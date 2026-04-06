@@ -1,0 +1,15 @@
+[package]
+name = "aspera-backend"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+actix-web = "4"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+chrono = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = true
