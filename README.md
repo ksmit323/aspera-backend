@@ -4,7 +4,7 @@ Rust-based backend for Aspera with EVM USDC payment indexing.
 
 ## Features
 
-- **EVM Indexer**: Real-time monitoring of USDC Transfer events via WebSocket
+- **EVM Indexer**: HTTP polling for USDC Transfer events
 - **Payment Verification**: REST API to verify on-chain payments
 - **Multi-chain Support**: Ethereum, Polygon, Arbitrum, Base
 - **PostgreSQL Storage**: Persistent payment records with status tracking
@@ -14,25 +14,25 @@ Rust-based backend for Aspera with EVM USDC payment indexing.
 ## Architecture
 
 ```
-┌─────────────┐     WebSocket      ┌──────────┐
-│ EVM Node    │◄──────────────────►│ Indexer  │
-│ (USDC)      │                    │          │
-└─────────────┘                    └────┬─────┘
-                                        │
-                              ┌─────────▼─────────┐
-                              │ PostgreSQL        │
-                              │ payments table    │
-                              └─────────┬─────────┘
-                                        │
-                              ┌─────────▼─────────┐
-                              │ REST API          │
-                              │ /api/payment/     │
-                              │ /api/webhook/     │
-                              └─────────┬─────────┘
-                                        │
-                              ┌─────────▼─────────┐
-                              │ Frontend          │
-                              └───────────────────┘
+┌─────────────┐      HTTP       ┌──────────┐
+│ EVM Node    │◄───────────────►│ Indexer  │
+│ (USDC)      │   (Polling)     │          │
+└─────────────┘                 └────┬─────┘
+                                     │
+                           ┌─────────▼─────────┐
+                           │ PostgreSQL        │
+                           │ payments table    │
+                           └─────────┬─────────┘
+                                     │
+                           ┌─────────▼─────────┐
+                           │ REST API          │
+                           │ /api/payment/     │
+                           │ /api/webhook/     │
+                           └─────────┬─────────┘
+                                     │
+                           ┌─────────▼─────────┐
+                           │ Frontend          │
+                           └───────────────────┘
 ```
 
 ## Quick Start
@@ -41,7 +41,7 @@ Rust-based backend for Aspera with EVM USDC payment indexing.
 
 - Rust 1.70+
 - PostgreSQL 14+
-- EVM RPC endpoint (WebSocket)
+- EVM RPC endpoint (HTTP)
 
 ### Setup
 

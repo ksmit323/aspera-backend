@@ -1,33 +1,33 @@
-use ethers::{
-    prelude::*,
-    providers::{Provider, Ws, StreamExt},
-    types::{Address, Filter, U256, H256},
-};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::time::Duration;
 use tracing::{info, error, debug};
 use anyhow::Result;
 
 /// USDC contract addresses by chain
-pub const USDC_CONTRACTS: &[(&str, &str)] = &[
-    ("ethereum", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
-    ("polygon", "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"),
-    ("arbitrum", "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8"),
-    ("base", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
-];
+pub fn usdc_address(chain_id: u64) -> Option<String> {
+    match chain_id {
+        1 => Some("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48".to_string()), // Ethereum
+        137 => Some("0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174".to_string()), // Polygon
+        42161 => Some("0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8".to_string()), // Arbitrum
+        8453 => Some("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_string()), // Base
+        _ => None,
+    }
+}
 
-/// ERC20 Transfer event signature
-const TRANSFER_EVENT_SIG: &str = "Transfer(address,address,uint256)";
+/// ERC20 Transfer event topic
+pub const TRANSFER_TOPIC: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
 #[derive(Debug, Clone)]
 pub struct IndexerConfig {
     pub rpc_url: String,
     pub chain_id: u64,
-    pub usdc_address: Address,
+    pub usdc_address: String,
     pub start_block: u64,
+    pub poll_interval_secs: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentEvent {
     pub tx_hash: String,
     pub from: String,
@@ -38,93 +38,196 @@ pub struct PaymentEvent {
 }
 
 pub struct EvmIndexer {
-    provider: Arc<Provider<Ws>>,
     config: IndexerConfig,
     db: PgPool,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcRequest {
+    jsonrpc: String,
+    method: String,
+    params: Vec<serde_json::Value>,
+    id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcResponse {
+    result: Option<serde_json::Value>,
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
 }
 
 impl EvmIndexer {
     pub async fn new(config: IndexerConfig, db: PgPool) -> Result<Self> {
-        let provider = Provider::<Ws>::connect(&config.rpc_url).await?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()?;
         
-        info!("Connected to EVM node at {}", config.rpc_url);
+        info!("EVM indexer initialized for chain {}", config.chain_id);
         
         Ok(Self {
-            provider: Arc::new(provider),
             config,
             db,
+            client,
         })
     }
 
     /// Start indexing USDC transfers
     pub async fn start_indexing(&self) -> Result<()> {
-        let usdc_address = self.config.usdc_address;
+        let mut current_block = self.config.start_block;
+        let poll_interval = Duration::from_secs(self.config.poll_interval_secs);
+
+        info!("Starting indexer from block {}", current_block);
+
+        loop {
+            match self.get_latest_block().await {
+                Ok(latest_block) => {
+                    if latest_block > current_block {
+                        let end_block = std::cmp::min(current_block + 1000, latest_block);
+                        
+                        if let Err(e) = self.scan_blocks(current_block, end_block).await {
+                            error!("Error scanning blocks {}-{}: {}", current_block, end_block, e);
+                        }
+                        
+                        current_block = end_block + 1;
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to get latest block: {}", e);
+                }
+            }
+
+            tokio::time::sleep(poll_interval).await;
+        }
+    }
+
+    /// Get the latest block number
+    async fn get_latest_block(&self) -> Result<u64> {
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: "eth_blockNumber".to_string(),
+            params: vec![],
+            id: 1,
+        };
+
+        let response: JsonRpcResponse = self.client
+            .post(&self.config.rpc_url)
+            .json(&request)
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        if let Some(error) = response.error {
+            return Err(anyhow::anyhow!("RPC error: {}", error.message));
+        }
+
+        let block_hex = response.result
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .ok_or_else(|| anyhow::anyhow!("Invalid block number response"))?;
+
+        let block_num = u64::from_str_radix(&block_hex.trim_start_matches("0x"), 16)?;
+        Ok(block_num)
+    }
+
+    /// Scan a range of blocks for USDC transfers
+    async fn scan_blocks(&self, from_block: u64, to_block: u64) -> Result<()> {
+        let filter = serde_json::json!({
+            "fromBlock": format!("0x{:x}", from_block),
+            "toBlock": format!("0x{:x}", to_block),
+            "address": self.config.usdc_address,
+            "topics": [TRANSFER_TOPIC]
+        });
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: "eth_getLogs".to_string(),
+            params: vec![filter],
+            id: 2,
+        };
+
+        let response: JsonRpcResponse = self.client
+            .post(&self.config.rpc_url)
+            .json(&request)
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        if let Some(error) = response.error {
+            return Err(anyhow::anyhow!("RPC error: {}", error.message));
+        }
+
+        let logs = response.result
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+
+        let log_count = logs.len();
         
-        // Create filter for USDC Transfer events
-        let filter = Filter::new()
-            .address(usdc_address)
-            .event(TRANSFER_EVENT_SIG)
-            .from_block(self.config.start_block);
-
-        info!("Starting indexer for USDC at {:?}", usdc_address);
-
-        // Subscribe to new events
-        let mut stream = self.provider.subscribe_logs(&filter).await?;
-
-        while let Some(log) = stream.next().await {
+        for log in logs {
             if let Err(e) = self.process_log(&log).await {
                 error!("Error processing log: {}", e);
             }
+        }
+
+        if log_count > 0 {
+            info!("Scanned blocks {}-{}, found {} USDC transfers", from_block, to_block, log_count);
         }
 
         Ok(())
     }
 
     /// Process a single transfer event
-    async fn process_log(&self, log: &ethers::types::Log) -> Result<()> {
-        // Parse the log data
-        let tx_hash = format!("{:?}", log.transaction_hash.unwrap_or_default());
-        let from = format!("0x{}", hex::encode(&log.topics[1].as_bytes()[12..]));
-        let to = format!("0x{}", hex::encode(&log.topics[2].as_bytes()[12..]));
+    async fn process_log(&self, log: &serde_json::Value) -> Result<()> {
+        let tx_hash = log["transactionHash"]
+            .as_str()
+            .unwrap_or("0x0")
+            .to_string();
+
+        let block_number_hex = log["blockNumber"]
+            .as_str()
+            .unwrap_or("0x0");
+        let block_number = u64::from_str_radix(&block_number_hex.trim_start_matches("0x"), 16)?;
+
+        let topics = log["topics"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Missing topics"))?;
+
+        if topics.len() < 3 {
+            return Ok(()); // Not a valid Transfer event
+        }
+
+        // Parse from address (topic[1])
+        let from = format!("0x{}", &topics[1].as_str().unwrap_or("0x")[26..]);
         
-        // Parse amount from data field
-        let amount = if log.data.len() >= 32 {
-            let amount_u256 = U256::from_big_endian(&log.data[0..32]);
-            // USDC has 6 decimals, so divide by 10^6
-            let amount_decimal = amount_u256.as_u128() as f64 / 1_000_000.0;
-            format!("{:.6}", amount_decimal)
-        } else {
-            "0".to_string()
-        };
+        // Parse to address (topic[2])
+        let to = format!("0x{}", &topics[2].as_str().unwrap_or("0x")[26..]);
 
-        let block_number = log.block_number.unwrap_or_default().as_u64();
-
-        // Get block timestamp
-        let timestamp = if let Some(block_num) = log.block_number {
-            match self.provider.get_block(block_num).await? {
-                Some(block) => block.timestamp.as_u64() as i64,
-                None => chrono::Utc::now().timestamp(),
-            }
-        } else {
-            chrono::Utc::now().timestamp()
-        };
+        // Parse amount from data field (USDC has 6 decimals)
+        let data = log["data"]
+            .as_str()
+            .unwrap_or("0x0");
+        let amount_raw = u128::from_str_radix(&data.trim_start_matches("0x"), 16)?;
+        let amount = amount_raw as f64 / 1_000_000.0;
 
         let event = PaymentEvent {
             tx_hash: tx_hash.clone(),
             from,
             to,
-            amount,
+            amount: format!("{:.6}", amount),
             block_number,
-            timestamp: chrono::DateTime::from_timestamp(timestamp, 0)
-                .unwrap_or_else(|| chrono::Utc::now()),
+            timestamp: chrono::Utc::now(),
         };
 
-        debug!("Detected USDC transfer: {:?}", event);
+        debug!("Detected USDC transfer: tx={}, amount={}", tx_hash, event.amount);
 
-        // Store in database
         self.store_event(&event).await?;
-
-        info!("Stored payment event: tx={}, amount={}", tx_hash, event.amount);
 
         Ok(())
     }
@@ -173,14 +276,12 @@ impl EvmIndexer {
             let amount: f64 = amount_str.parse()?;
             let to_lower = to_address.to_lowercase();
 
-            // Check if amount matches (with small tolerance for floating point)
             let amount_matches = (amount - expected_amount).abs() < 0.000001;
             let recipient_matches = to_lower == normalized_recipient;
 
             let verified = amount_matches && recipient_matches;
 
             if verified {
-                // Update status to verified
                 sqlx::query(
                     "UPDATE payments SET status = 'verified' WHERE tx_hash = $1"
                 )

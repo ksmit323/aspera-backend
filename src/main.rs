@@ -194,11 +194,16 @@ async fn run_indexer(db: PgPool) -> Result<()> {
         _ => return Err(anyhow::anyhow!("Unsupported chain ID: {}", chain_id)),
     };
 
+    let poll_interval = env::var("POLL_INTERVAL_SECS")
+        .unwrap_or_else(|_| String::from("10"))
+        .parse::<u64>()?;
+
     let config = IndexerConfig {
         rpc_url,
         chain_id,
         usdc_address,
         start_block,
+        poll_interval_secs: poll_interval,
     };
 
     info!("Starting EVM indexer for chain {}...", chain_id);
