@@ -21,6 +21,9 @@ pub struct CreateOrderResponse {
     sign_message: String,
 }
 
+// Order and OrderStatus are declared per M2 spec (full table mapping + enum for status).
+// They are used by later handlers (M5+); allow dead_code for this milestone.
+#[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Order {
     pub id: String,
@@ -38,6 +41,7 @@ pub struct Order {
     pub failure_reason: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderStatus {
     Pending,
@@ -47,6 +51,7 @@ pub enum OrderStatus {
 }
 
 impl OrderStatus {
+    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             OrderStatus::Pending => "pending",
