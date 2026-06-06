@@ -260,17 +260,9 @@ pub async fn submit_tx(
         _ => {}
     }
 
-    // 4. Inline verify (M4)
-    let client = reqwest::Client::new();
-    let recipient_addr: Address = match state.recipient.parse() {
-        Ok(a) => a,
-        Err(_) => {
-            return HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "internal_error",
-                "message": "invalid recipient wallet in state"
-            }));
-        }
-    };
+    // 4. Inline verify (M4) — reuse the pooled client and pre-parsed recipient from AppState
+    let client = state.http_client.clone();
+    let recipient_addr = state.recipient_address;
 
     let verify_result = match crate::verifier::verify_tx(
         &client,
@@ -305,13 +297,24 @@ pub async fn submit_tx(
             }))
         }
         crate::verifier::VerifyResult::Failed(reason) => {
-            // 6. Terminal fail
-            let _ =
+            // 6. Terminal fail — persist the failure reason. If this write fails we return 500
+            // so the caller does not think the order was successfully marked failed when it wasn't.
+            if let Err(e) =
                 sqlx::query("UPDATE orders SET status = 'failed', failure_reason = ? WHERE id = ?")
                     .bind(&reason)
                     .bind(&order.id)
                     .execute(&state.db)
-                    .await;
+                    .await
+            {
+                error!(
+                    "failed to persist failed status for order {}: {}",
+                    order.id, e
+                );
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "error": "internal_error",
+                    "message": "failed to persist order state"
+                }));
+            }
 
             HttpResponse::UnprocessableEntity().json(serde_json::json!({
                 "status": "failed",
@@ -322,12 +325,40 @@ pub async fn submit_tx(
             paid_amount,
             block_number,
         } => {
-            // 7. Success: mint 32-byte hex token, 24h expiry, mark paid
+            // 7. Success: mint 32-byte hex token, 24h expiry, mark paid.
+            // The token is only returned (and thus usable) after the UPDATE succeeds.
             let download_token = generate_download_token();
             let now = chrono::Utc::now().timestamp();
             let expires_at = now + 86400;
 
-            let _ = sqlx::query(
+            let paid_i = match i64::try_from(paid_amount) {
+                Ok(v) => v,
+                Err(_) => {
+                    error!(
+                        "paid_amount {} overflows i64 for order {}",
+                        paid_amount, order.id
+                    );
+                    return HttpResponse::InternalServerError().json(serde_json::json!({
+                        "error": "internal_error",
+                        "message": "amount overflow"
+                    }));
+                }
+            };
+            let block_i = match i64::try_from(block_number) {
+                Ok(v) => v,
+                Err(_) => {
+                    error!(
+                        "block_number {} overflows i64 for order {}",
+                        block_number, order.id
+                    );
+                    return HttpResponse::InternalServerError().json(serde_json::json!({
+                        "error": "internal_error",
+                        "message": "block number overflow"
+                    }));
+                }
+            };
+
+            if let Err(e) = sqlx::query(
                 r#"
                 UPDATE orders SET
                     status = 'paid',
@@ -339,14 +370,24 @@ pub async fn submit_tx(
                 WHERE id = ?
                 "#,
             )
-            .bind(paid_amount as i64)
-            .bind(block_number as i64)
+            .bind(paid_i)
+            .bind(block_i)
             .bind(&download_token)
             .bind(expires_at)
             .bind(now)
             .bind(&order.id)
             .execute(&state.db)
-            .await;
+            .await
+            {
+                error!(
+                    "failed to persist paid state + token for order {}: {}",
+                    order.id, e
+                );
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "error": "internal_error",
+                    "message": "failed to persist order state"
+                }));
+            }
 
             HttpResponse::Ok().json(serde_json::json!({
                 "status": "paid",
@@ -380,11 +421,10 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
 
     if order.status == "submitted" {
         // Re-verify on poll (exactly as specified for GET while submitted)
-        let client = reqwest::Client::new();
-        if let (Ok(recipient_addr), Ok(payer_addr)) = (
-            state.recipient.parse::<Address>(),
-            order.wallet_address.parse::<Address>(),
-        ) {
+        // Use pooled client + pre-parsed recipient_address from AppState.
+        let client = state.http_client.clone();
+        let recipient_addr = state.recipient_address;
+        if let Ok(payer_addr) = order.wallet_address.parse::<Address>() {
             if let Ok(v) = crate::verifier::verify_tx(
                 &client,
                 &state.rpc_url,
@@ -398,13 +438,24 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                 match v {
                     crate::verifier::VerifyResult::Pending => {}
                     crate::verifier::VerifyResult::Failed(reason) => {
-                        let _ = sqlx::query(
+                        // Persist the failure. On write failure return 500 (do not claim we marked it failed).
+                        if let Err(e) = sqlx::query(
                             "UPDATE orders SET status = 'failed', failure_reason = ? WHERE id = ?",
                         )
                         .bind(&reason)
                         .bind(&order.id)
                         .execute(&state.db)
-                        .await;
+                        .await
+                        {
+                            error!(
+                                "failed to persist failed status for order {}: {}",
+                                order.id, e
+                            );
+                            return HttpResponse::InternalServerError().json(serde_json::json!({
+                                "error": "internal_error",
+                                "message": "failed to persist order state"
+                            }));
+                        }
                         order.status = "failed".to_string();
                         order.failure_reason = Some(reason);
                     }
@@ -416,7 +467,38 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                         let now = chrono::Utc::now().timestamp();
                         let expires_at = now + 86400;
 
-                        let _ = sqlx::query(
+                        let paid_i = match i64::try_from(paid_amount) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                error!(
+                                    "paid_amount {} overflows i64 for order {}",
+                                    paid_amount, order.id
+                                );
+                                return HttpResponse::InternalServerError().json(
+                                    serde_json::json!({
+                                        "error": "internal_error",
+                                        "message": "amount overflow"
+                                    }),
+                                );
+                            }
+                        };
+                        let block_i = match i64::try_from(block_number) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                error!(
+                                    "block_number {} overflows i64 for order {}",
+                                    block_number, order.id
+                                );
+                                return HttpResponse::InternalServerError().json(
+                                    serde_json::json!({
+                                        "error": "internal_error",
+                                        "message": "block number overflow"
+                                    }),
+                                );
+                            }
+                        };
+
+                        if let Err(e) = sqlx::query(
                             r#"
                             UPDATE orders SET
                                 status = 'paid',
@@ -428,18 +510,29 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                             WHERE id = ?
                             "#,
                         )
-                        .bind(paid_amount as i64)
-                        .bind(block_number as i64)
+                        .bind(paid_i)
+                        .bind(block_i)
                         .bind(&download_token)
                         .bind(expires_at)
                         .bind(now)
                         .bind(&order.id)
                         .execute(&state.db)
-                        .await;
+                        .await
+                        {
+                            error!(
+                                "failed to persist paid state + token for order {}: {}",
+                                order.id, e
+                            );
+                            return HttpResponse::InternalServerError().json(serde_json::json!({
+                                "error": "internal_error",
+                                "message": "failed to persist order state"
+                            }));
+                        }
 
+                        // Only mutate the in-memory copy (used for the final response) after the write succeeded.
                         order.status = "paid".to_string();
-                        order.paid_amount = Some(paid_amount as i64);
-                        order.block_number = Some(block_number as i64);
+                        order.paid_amount = Some(paid_i);
+                        order.block_number = Some(block_i);
                         order.download_token = Some(download_token);
                         order.token_expires_at = Some(expires_at);
                         order.paid_at = Some(now);

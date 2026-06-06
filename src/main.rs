@@ -6,6 +6,7 @@ mod verifier;
 
 use actix_cors::Cors;
 use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
+use alloy_primitives::Address;
 use sqlx::SqlitePool;
 use std::env;
 use tracing::{error, info};
@@ -14,7 +15,9 @@ use tracing::{error, info};
 pub(crate) struct AppState {
     pub(crate) db: SqlitePool,
     pub(crate) recipient: String,
-    pub(crate) rpc_url: String, // now used by submit-tx / get_order (M5)
+    pub(crate) recipient_address: Address, // pre-parsed at startup; read by submit-tx/get_order handlers (orders.rs)
+    pub(crate) rpc_url: String,
+    pub(crate) http_client: reqwest::Client, // single pooled client; read by submit-tx/get_order (orders.rs)
 }
 
 #[get("/health")]
@@ -73,6 +76,11 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    // Pre-parse once. The string form is still needed for JSON responses and logs.
+    let recipient_address: Address = recipient
+        .parse()
+        .expect("RECIPIENT_WALLET was validated as a well-formed address at startup");
+
     let rpc_url = match env::var("RPC_URL") {
         Ok(u) if !u.trim().is_empty() => u,
         _ => {
@@ -80,6 +88,9 @@ async fn main() -> std::io::Result<()> {
             std::process::exit(1);
         }
     };
+
+    // One Client for the process (holds connection pool, DNS, etc.). Clone is cheap and shares it.
+    let http_client = reqwest::Client::new();
 
     info!("Starting Aspera backend on port {}", port);
 
@@ -95,7 +106,13 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    let state = AppState { db, recipient, rpc_url };
+    let state = AppState {
+        db,
+        recipient,
+        recipient_address,
+        rpc_url,
+        http_client,
+    };
 
     info!("Server running on port {}", port);
 
