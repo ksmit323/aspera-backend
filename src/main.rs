@@ -14,8 +14,7 @@ use tracing::{error, info};
 pub(crate) struct AppState {
     pub(crate) db: SqlitePool,
     pub(crate) recipient: String,
-    #[allow(dead_code)]
-    pub(crate) rpc_url: String, // loaded for verifier (M4+); fail-fast at startup per M4 scope. Unused until submit-tx/polling wire in M5.
+    pub(crate) rpc_url: String, // now used by submit-tx / get_order (M5)
 }
 
 #[get("/health")]
@@ -113,6 +112,8 @@ async fn main() -> std::io::Result<()> {
             .service(health)
             .service(download)
             .service(orders::create_order)
+            .service(orders::submit_tx)
+            .service(orders::get_order)
     })
     .bind(("0.0.0.0", port))?
     .run()
