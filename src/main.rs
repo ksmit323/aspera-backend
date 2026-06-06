@@ -1,5 +1,6 @@
 mod chain;
 mod db;
+mod orders;
 
 use actix_cors::Cors;
 use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
@@ -8,10 +9,9 @@ use std::env;
 use tracing::{error, info};
 
 #[derive(Clone)]
-struct AppState {
-    // db is unused in M1 (no order handlers yet) but required for AppState shape used by later milestones.
-    #[allow(dead_code)]
-    db: SqlitePool,
+pub(crate) struct AppState {
+    pub(crate) db: SqlitePool,
+    pub(crate) recipient: String,
 }
 
 #[get("/health")]
@@ -59,8 +59,16 @@ async fn main() -> std::io::Result<()> {
         .and_then(|p| p.parse().ok())
         .unwrap_or(3001);
 
-    let database_url = env::var("DATABASE_URL")
-        .unwrap_or_else(|_| String::from("sqlite:./aspera.db"));
+    let database_url =
+        env::var("DATABASE_URL").unwrap_or_else(|_| String::from("sqlite:./aspera.db"));
+
+    let recipient = match env::var("RECIPIENT_WALLET") {
+        Ok(w) if orders::validate_wallet_address(&w) => w.to_lowercase(),
+        _ => {
+            error!("RECIPIENT_WALLET env var is required and must be a valid 0x-prefixed 40-hex address");
+            std::process::exit(1);
+        }
+    };
 
     info!("Starting Aspera backend on port {}", port);
 
@@ -76,7 +84,7 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    let state = AppState { db };
+    let state = AppState { db, recipient };
 
     info!("Server running on port {}", port);
 
@@ -92,6 +100,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(state.clone()))
             .service(health)
             .service(download)
+            .service(orders::create_order)
     })
     .bind(("0.0.0.0", port))?
     .run()
