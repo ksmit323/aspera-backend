@@ -1,6 +1,7 @@
 mod chain;
 mod db;
 mod orders;
+mod signature;
 
 use actix_cors::Cors;
 use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
