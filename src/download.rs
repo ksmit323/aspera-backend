@@ -52,7 +52,7 @@ pub async fn download(
 
     let now = chrono::Utc::now().timestamp();
 
-    // Check limits before attempting the atomic increment.
+    // Check limits before doing I/O or consuming a slot.
     if order.download_count >= 3 || order.token_expires_at.map_or(true, |exp| now > exp) {
         return Either::Right(HttpResponse::Gone().json(serde_json::json!({
             "error": "token_invalid",
@@ -60,8 +60,29 @@ pub async fn download(
         })));
     }
 
-    // Atomic increment: the WHERE ensures we only succeed if still under limit.
-    // This avoids races where two requests both see count=2 and both increment to 3.
+    // Open the file *before* the atomic UPDATE.
+    // A server-side failure (missing BINARY_PATH, permissions, disk, etc.) must not
+    // consume one of the buyer's 3 allowed downloads.
+    let file = match actix_files::NamedFile::open_async(&state.binary_path).await {
+        Ok(f) => {
+            let disposition = actix_web::http::header::ContentDisposition {
+                disposition: actix_web::http::header::DispositionType::Attachment,
+                parameters: vec![actix_web::http::header::DispositionParam::Filename(
+                    "aspera-linux-x64.tar.gz".to_string(),
+                )],
+            };
+            f.set_content_disposition(disposition)
+        }
+        Err(e) => {
+            error!("failed to open BINARY_PATH {}: {}", state.binary_path, e);
+            return Either::Right(HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "failed to serve file"
+            })));
+        }
+    };
+
+    // Atomic increment: only claim a slot if we have a usable file handle.
     let update = sqlx::query(
         "UPDATE orders SET download_count = download_count + 1 \
          WHERE id = ? AND download_count < 3 AND token_expires_at > ?",
@@ -73,31 +94,24 @@ pub async fn download(
 
     match update {
         Ok(res) if res.rows_affected() == 1 => {
-            // Increment succeeded; now stream the file.
-            match actix_files::NamedFile::open_async(&state.binary_path).await {
-                Ok(file) => {
-                    let disposition = actix_web::http::header::ContentDisposition {
-                        disposition: actix_web::http::header::DispositionType::Attachment,
-                        parameters: vec![actix_web::http::header::DispositionParam::Filename(
-                            "aspera-linux-x64.tar.gz".to_string(),
-                        )],
-                    };
-                    return Either::Left(file.set_content_disposition(disposition));
-                }
-                Err(e) => {
-                    error!("failed to open BINARY_PATH {}: {}", state.binary_path, e);
-                    Either::Right(HttpResponse::InternalServerError().json(serde_json::json!({
-                        "error": "internal_error",
-                        "message": "failed to serve file"
-                    })))
-                }
-            }
+            // Successfully claimed a slot → return the already-opened file.
+            Either::Left(file)
         }
-        _ => {
-            // Update affected 0 rows (race condition took the last slot) or DB error.
+        Ok(_) => {
+            // 0 rows affected: race or limit reached between the pre-check and now.
             Either::Right(HttpResponse::Gone().json(serde_json::json!({
                 "error": "token_invalid",
                 "message": "download limit reached"
+            })))
+        }
+        Err(e) => {
+            error!(
+                "failed to increment download_count for order {}: {}",
+                order.id, e
+            );
+            Either::Right(HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "failed to record download"
             })))
         }
     }
