@@ -2,6 +2,7 @@ mod chain;
 mod db;
 mod orders;
 mod signature;
+mod verifier;
 
 use actix_cors::Cors;
 use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
