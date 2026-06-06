@@ -37,7 +37,8 @@ pub struct Order {
     pub id: String,
     pub wallet_address: String,
     pub expected_amount: i64,
-    pub status: String,
+    #[sqlx(try_from = "String")]
+    pub status: OrderStatus,
     pub tx_hash: Option<String>,
     pub paid_amount: Option<i64>,
     pub block_number: Option<i64>,
@@ -48,6 +49,50 @@ pub struct Order {
     pub created_at: i64, // present in DB rows and FromRow; not currently read by handlers
     pub paid_at: Option<i64>,
     pub failure_reason: Option<String>,
+}
+
+/// All possible order statuses in one place (preferred over scattering string literals).
+/// Stored as lowercase strings in the DB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OrderStatus {
+    Pending,
+    Submitted,
+    Paid,
+    Failed,
+}
+
+impl OrderStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OrderStatus::Pending => "pending",
+            OrderStatus::Submitted => "submitted",
+            OrderStatus::Paid => "paid",
+            OrderStatus::Failed => "failed",
+        }
+    }
+}
+
+impl TryFrom<&str> for OrderStatus {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "pending" => Ok(OrderStatus::Pending),
+            "submitted" => Ok(OrderStatus::Submitted),
+            "paid" => Ok(OrderStatus::Paid),
+            "failed" => Ok(OrderStatus::Failed),
+            _ => Err(anyhow::anyhow!("unknown order status: {}", value)),
+        }
+    }
+}
+
+impl TryFrom<String> for OrderStatus {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
 }
 
 pub fn validate_wallet_address(addr: &str) -> bool {
@@ -77,12 +122,13 @@ pub async fn create_order(
     let insert_result = sqlx::query(
         r#"
         INSERT INTO orders (id, wallet_address, expected_amount, status, created_at)
-        VALUES (?, ?, ?, 'pending', ?)
+        VALUES (?, ?, ?, ?, ?)
         "#,
     )
     .bind(&id)
     .bind(&wallet_address)
     .bind(expected_amount)
+    .bind(OrderStatus::Pending.as_str())
     .bind(created_at)
     .execute(&state.db)
     .await;
@@ -133,7 +179,8 @@ async fn record_order_failed(
     reason: String,
 ) -> Result<(), HttpResponse> {
     if let Err(e) =
-        sqlx::query("UPDATE orders SET status = 'failed', failure_reason = ? WHERE id = ?")
+        sqlx::query("UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?")
+            .bind(OrderStatus::Failed.as_str())
             .bind(&reason)
             .bind(order_id)
             .execute(db)
@@ -191,7 +238,7 @@ async fn record_order_paid(
     if let Err(e) = sqlx::query(
         r#"
         UPDATE orders SET
-            status = 'paid',
+            status = ?,
             paid_amount = ?,
             block_number = ?,
             download_token = ?,
@@ -200,6 +247,7 @@ async fn record_order_paid(
         WHERE id = ?
         "#,
     )
+    .bind(OrderStatus::Paid.as_str())
     .bind(paid_i)
     .bind(block_i)
     .bind(&download_token)
@@ -247,7 +295,7 @@ pub async fn submit_tx(
         }
     };
 
-    if order.status != "pending" {
+    if order.status != OrderStatus::Pending {
         return HttpResponse::BadRequest().json(serde_json::json!({
             "error": "invalid_status",
             "message": "order must be in pending state"
@@ -286,10 +334,12 @@ pub async fn submit_tx(
 
     // 3. CAS to submitted (UNIQUE on tx_hash + status guard gives 409 on replay)
     let cas_result = sqlx::query(
-        "UPDATE orders SET tx_hash = ?, status = 'submitted' WHERE id = ? AND status = 'pending'",
+        "UPDATE orders SET tx_hash = ?, status = ? WHERE id = ? AND status = ?",
     )
     .bind(&tx_hash)
+    .bind(OrderStatus::Submitted.as_str())
     .bind(&order.id)
+    .bind(OrderStatus::Pending.as_str())
     .execute(&state.db)
     .await;
 
@@ -371,17 +421,11 @@ pub async fn submit_tx(
             paid_amount,
             block_number,
         } => {
-            let (download_token, expires_at) = match record_order_paid(
-                &state.db,
-                &order.id,
-                paid_amount,
-                block_number,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
+            let (download_token, expires_at) =
+                match record_order_paid(&state.db, &order.id, paid_amount, block_number).await {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
             HttpResponse::Ok().json(serde_json::json!({
                 "status": "paid",
                 "download_token": download_token,
@@ -412,7 +456,7 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
         }
     };
 
-    if order.status == "submitted" {
+    if order.status == OrderStatus::Submitted {
         // Re-verify on poll (exactly as specified for GET while submitted)
         // Use pooled client + pre-parsed recipient_address from AppState.
         let client = state.http_client.clone();
@@ -440,7 +484,7 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                             {
                                 return resp;
                             }
-                            order.status = "failed".to_string();
+                            order.status = OrderStatus::Failed;
                             order.failure_reason = Some(reason);
                         }
                         crate::verifier::VerifyResult::Ok {
@@ -461,13 +505,9 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
 
                             // Only mutate the in-memory copy (used for the final response) after the write succeeded.
                             // (The heavy lifting was done by the helper.)
-                            order.status = "paid".to_string();
-                            order.paid_amount = Some(
-                                i64::try_from(paid_amount).unwrap_or(0),
-                            );
-                            order.block_number = Some(
-                                i64::try_from(block_number).unwrap_or(0),
-                            );
+                            order.status = OrderStatus::Paid;
+                            order.paid_amount = Some(i64::try_from(paid_amount).unwrap_or(0));
+                            order.block_number = Some(i64::try_from(block_number).unwrap_or(0));
                             order.download_token = Some(download_token);
                             order.token_expires_at = Some(expires_at);
                             order.paid_at = Some(chrono::Utc::now().timestamp());
@@ -479,8 +519,9 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                     // Mark failed so the order is not trapped in 'submitted' forever.
                     let reason = format!("tx verification failed: {}", e);
                     if let Err(db_e) = sqlx::query(
-                        "UPDATE orders SET status = 'failed', failure_reason = ? WHERE id = ?",
+                        "UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?",
                     )
+                    .bind(OrderStatus::Failed.as_str())
                     .bind(&reason)
                     .bind(&order.id)
                     .execute(&state.db)
@@ -495,14 +536,14 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                             "message": "failed to persist order state"
                         }));
                     }
-                    order.status = "failed".to_string();
+                    order.status = OrderStatus::Failed;
                     order.failure_reason = Some(reason);
                 }
             }
         }
     }
 
-    let download_token = if order.status == "paid" {
+    let download_token = if order.status == OrderStatus::Paid {
         order.download_token.clone()
     } else {
         None
