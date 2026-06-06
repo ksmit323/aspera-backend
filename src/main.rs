@@ -10,6 +10,7 @@ use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
 use alloy_primitives::Address;
 use sqlx::SqlitePool;
 use std::env;
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 #[derive(Clone)]
@@ -69,7 +70,11 @@ async fn main() -> std::io::Result<()> {
     };
 
     // One Client for the process (holds connection pool, DNS, etc.). Clone is cheap and shares it.
-    let http_client = reqwest::Client::new();
+    // Timeout prevents a slow/hung RPC from pinning an actix worker indefinitely.
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("failed to build reqwest client");
 
     let binary_path = env::var("BINARY_PATH").unwrap_or_else(|_| {
         warn!("BINARY_PATH env var not set; download endpoint will fail until configured");
