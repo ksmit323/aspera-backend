@@ -7,6 +7,7 @@ use actix_web::{get, web, Either, HttpResponse};
 use serde::Deserialize;
 use tracing::error;
 
+use crate::chain;
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -53,7 +54,9 @@ pub async fn download(
     let now = chrono::Utc::now().timestamp();
 
     // Check limits before doing I/O or consuming a slot.
-    if order.download_count >= 3 || order.token_expires_at.map_or(true, |exp| now > exp) {
+    if order.download_count >= chain::DOWNLOAD_MAX_ATTEMPTS
+        || order.token_expires_at.map_or(true, |exp| now > exp)
+    {
         return Either::Right(HttpResponse::Gone().json(serde_json::json!({
             "error": "token_invalid",
             "message": "token expired or download limit reached"
@@ -85,9 +88,10 @@ pub async fn download(
     // Atomic increment: only claim a slot if we have a usable file handle.
     let update = sqlx::query(
         "UPDATE orders SET download_count = download_count + 1 \
-         WHERE id = ? AND download_count < 3 AND token_expires_at > ?",
+         WHERE id = ? AND download_count < ? AND token_expires_at > ?",
     )
     .bind(&order.id)
+    .bind(chain::DOWNLOAD_MAX_ATTEMPTS)
     .bind(now)
     .execute(&state.db)
     .await;

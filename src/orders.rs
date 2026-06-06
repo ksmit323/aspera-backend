@@ -105,7 +105,7 @@ pub async fn create_order(
 
     let wallet_address = wallet.to_lowercase();
     let id = uuid::Uuid::new_v4().to_string();
-    let expected_amount: i64 = 50_000_000;
+    let expected_amount: i64 = chain::EXPECTED_AMOUNT_MICROS as i64;
     let created_at = chrono::Utc::now().timestamp();
     let sign_message = format!("aspera.dev order {}", id);
 
@@ -329,7 +329,7 @@ pub async fn submit_tx(
             // The token is only returned (and thus usable) after the UPDATE succeeds.
             let download_token = generate_download_token();
             let now = chrono::Utc::now().timestamp();
-            let expires_at = now + 86400;
+            let expires_at = now + chain::DOWNLOAD_TOKEN_EXPIRY_SECS;
 
             let paid_i = match i64::try_from(paid_amount) {
                 Ok(v) => v,
@@ -465,7 +465,7 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                     } => {
                         let download_token = generate_download_token();
                         let now = chrono::Utc::now().timestamp();
-                        let expires_at = now + 86400;
+                        let expires_at = now + chain::DOWNLOAD_TOKEN_EXPIRY_SECS;
 
                         let paid_i = match i64::try_from(paid_amount) {
                             Ok(v) => v,
