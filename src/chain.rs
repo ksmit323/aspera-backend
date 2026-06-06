@@ -17,12 +17,12 @@ pub const TRANSFER_TOPIC: &str =
 /// Minimum number of confirmations required before considering a tx final (2 on Base).
 pub const MIN_CONFIRMATIONS: u64 = 2;
 
-/// Expected payment amount in micro-USDC (50.00 USD).
+/// Expected payment amount in micro-USDC (1.00 USD).
 /// Used for order creation and verification (strict >= check).
-pub const EXPECTED_AMOUNT_MICROS: u64 = 50_000_000;
+pub const EXPECTED_AMOUNT_MICROS: u64 = 1_000_000;
 
 /// Human-readable display string for the expected amount (used only in responses).
-pub const EXPECTED_AMOUNT_DISPLAY: &str = "50.00";
+pub const EXPECTED_AMOUNT_DISPLAY: &str = "1.00";
 
 /// Maximum number of times a download token can be used (3 attempts).
 pub const DOWNLOAD_MAX_ATTEMPTS: i64 = 3;

@@ -255,6 +255,7 @@ fn topic_to_address(topic: &str) -> Result<Address> {
 
 #[cfg(test)]
 mod tests {
+    use crate::chain;
     use super::*;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -331,7 +332,7 @@ mod tests {
             "0xdeadbeef",
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
-            50_000_000,
+            chain::EXPECTED_AMOUNT_MICROS as u128,
         )
         .await
         .unwrap();
@@ -404,7 +405,7 @@ mod tests {
             "0xtx",
             addr("0x0000000000000000000000000000000000000001"), // our expected recipient
             addr("0x000000000000000000000000000000000000000a"),
-            50_000_000,
+            chain::EXPECTED_AMOUNT_MICROS as u128,
         )
         .await
         .unwrap();
@@ -438,7 +439,7 @@ mod tests {
             "0xtx",
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"), // expected payer != log from
-            50_000_000,
+            chain::EXPECTED_AMOUNT_MICROS as u128,
         )
         .await
         .unwrap();
@@ -451,7 +452,7 @@ mod tests {
         let server = MockServer::start().await;
         let to_topic = format!("0x000000000000000000000000{:0>40}", "0001");
         let from_topic = format!("0x000000000000000000000000{:0>40}", "0002");
-        // value = 1 USDC (1_000_000 micros) < 50
+        // value = 1 USDC < 2 * EXPECTED_AMOUNT_MICROS
         let log = transfer_log(
             USDC_BASE,
             TRANSFER_TOPIC,
@@ -469,7 +470,7 @@ mod tests {
             "0xtx",
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
-            50_000_000,
+            chain::EXPECTED_AMOUNT_MICROS as u128 * 2,
         )
         .await
         .unwrap();
@@ -500,7 +501,7 @@ mod tests {
             "0xtx",
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
-            50_000_000,
+            chain::EXPECTED_AMOUNT_MICROS as u128,
         )
         .await
         .unwrap();
@@ -530,7 +531,7 @@ mod tests {
             TRANSFER_TOPIC,
             &good_payer_topic,
             &bad_recipient_topic,
-            "0x0000000000000000000000000000000000000000000000000000000002faf080",
+            "0x00000000000000000000000000000000000000000000000000000000004c4b40", // 5 USDC (different amount, will be skipped)
         );
         // Second log: correct to, sufficient amount (this must be chosen)
         let log2 = transfer_log(
@@ -538,7 +539,7 @@ mod tests {
             TRANSFER_TOPIC,
             &good_payer_topic,
             &good_recipient_topic,
-            "0x0000000000000000000000000000000000000000000000000000000002faf080",
+            "0x0000000000000000000000000000000000000000000000000000000000989680", // 10 USDC
         );
         let rec = receipt_json("0x1", "0x200", vec![log1, log2]);
         mount_receipt(&server, rec).await;
@@ -550,13 +551,13 @@ mod tests {
             "0xtx",
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
-            50_000_000,
+            chain::EXPECTED_AMOUNT_MICROS as u128,
         )
         .await
         .unwrap();
 
         match res {
-            VerifyResult::Ok { paid_amount, .. } => assert_eq!(paid_amount, 50_000_000),
+            VerifyResult::Ok { paid_amount, .. } => assert_eq!(paid_amount, 10_000_000),
             other => panic!("expected Ok, got {:?}", other),
         }
     }
@@ -583,9 +584,9 @@ mod tests {
             .parse()
             .unwrap();
 
-        // For a 1 USDC send, use 1_000_000. If you sent 50 USDC use 50_000_000 etc.
+        // Use chain::EXPECTED_AMOUNT_MICROS for the product's expected amount (currently $1).
         // The Ok call must use an expected <= actual transferred amount.
-        let expected_ok: u128 = 1_000_000; // 1 USDC in micros — adjust to match what the tx actually sent
+        let expected_ok: u128 = chain::EXPECTED_AMOUNT_MICROS as u128; // adjust comment if you use a different test tx amount
 
         let client = reqwest::Client::new();
 
