@@ -1,5 +1,6 @@
 mod chain;
 mod db;
+mod download;
 mod orders;
 mod signature;
 mod verifier;
@@ -9,7 +10,7 @@ use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
 use alloy_primitives::Address;
 use sqlx::SqlitePool;
 use std::env;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -18,6 +19,7 @@ pub(crate) struct AppState {
     pub(crate) recipient_address: Address, // pre-parsed at startup; read by submit-tx/get_order handlers (orders.rs)
     pub(crate) rpc_url: String,
     pub(crate) http_client: reqwest::Client, // single pooled client; read by submit-tx/get_order (orders.rs)
+    pub(crate) binary_path: String,          // from BINARY_PATH env; used only by download handler
 }
 
 #[get("/health")]
@@ -27,29 +29,6 @@ async fn health() -> impl Responder {
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "service": "aspera-backend"
     }))
-}
-
-#[get("/api/download")]
-async fn download(
-    query: web::Query<std::collections::HashMap<String, String>>,
-    _state: web::Data<AppState>,
-) -> impl Responder {
-    let token = query.get("token");
-
-    match token {
-        Some(t) => {
-            // TODO: Verify token and return download URL
-            HttpResponse::Ok().json(serde_json::json!({
-                "success": false,
-                "message": "Download system not yet implemented",
-                "token": t
-            }))
-        }
-        None => HttpResponse::BadRequest().json(serde_json::json!({
-            "success": false,
-            "message": "Missing download token"
-        })),
-    }
 }
 
 #[actix_web::main]
@@ -92,6 +71,17 @@ async fn main() -> std::io::Result<()> {
     // One Client for the process (holds connection pool, DNS, etc.). Clone is cheap and shares it.
     let http_client = reqwest::Client::new();
 
+    let binary_path = env::var("BINARY_PATH").unwrap_or_else(|_| {
+        warn!("BINARY_PATH env var not set; download endpoint will fail until configured");
+        "./aspera-linux-x64.tar.gz".to_string()
+    });
+    if !std::path::Path::new(&binary_path).exists() {
+        warn!(
+            "BINARY_PATH file does not exist at startup: {}",
+            binary_path
+        );
+    }
+
     info!("Starting Aspera backend on port {}", port);
 
     // Initialize database
@@ -112,6 +102,7 @@ async fn main() -> std::io::Result<()> {
         recipient_address,
         rpc_url,
         http_client,
+        binary_path,
     };
 
     info!("Server running on port {}", port);
@@ -127,7 +118,7 @@ async fn main() -> std::io::Result<()> {
             .wrap(cors)
             .app_data(web::Data::new(state.clone()))
             .service(health)
-            .service(download)
+            .service(download::download)
             .service(orders::create_order)
             .service(orders::submit_tx)
             .service(orders::get_order)
