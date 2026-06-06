@@ -51,9 +51,13 @@ pub async fn verify_tx(
     };
 
     // 1. Fetch receipt (the source of truth for logs, status, block).
-    let receipt: Option<TxReceipt> =
-        rpc_call(client, rpc_url, "eth_getTransactionReceipt", serde_json::json!([tx_hash]))
-            .await?;
+    let receipt: Option<TxReceipt> = rpc_call(
+        client,
+        rpc_url,
+        "eth_getTransactionReceipt",
+        serde_json::json!([tx_hash]),
+    )
+    .await?;
 
     let receipt = match receipt {
         Some(r) => r,
@@ -113,7 +117,11 @@ pub async fn verify_tx(
 
     let log = match matched {
         Some(l) => l,
-        None => return Ok(VerifyResult::Failed("no matching USDC transfer in tx".to_string())),
+        None => {
+            return Ok(VerifyResult::Failed(
+                "no matching USDC transfer in tx".to_string(),
+            ))
+        }
     };
 
     // Now the from and value checks on the chosen log.
@@ -132,7 +140,9 @@ pub async fn verify_tx(
         .into_uint()
         .ok_or_else(|| anyhow!("Transfer value not a uint"))?;
     // Safe: USDC amounts in practice fit in u128 (max supply << 2^128).
-    let paid_amount: u128 = value_u256.try_into().map_err(|_| anyhow!("value exceeds u128"))?;
+    let paid_amount: u128 = value_u256
+        .try_into()
+        .map_err(|_| anyhow!("value exceeds u128"))?;
 
     if paid_amount < expected_amount_micros {
         return Ok(VerifyResult::Failed(format!(
@@ -157,6 +167,7 @@ struct JsonRpcResponse<T> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TxReceipt {
     status: Option<String>,
     block_number: Option<String>,
@@ -237,7 +248,7 @@ fn topic_to_address(topic: &str) -> Result<Address> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn mk_client() -> reqwest::Client {
@@ -248,13 +259,11 @@ mod tests {
         s.parse().expect("valid test address")
     }
 
-    // A helper to mount a JSON-RPC mock that responds based on the method in the body.
-    // We use a simple approach: one mock per call type for the test cases.
+    // Mount helpers using body_string_contains for reliable JSON-RPC method dispatch
+    // across the two sequential POST calls that verify_tx makes.
     async fn mount_receipt(server: &MockServer, body: serde_json::Value) {
         Mock::given(method("POST"))
-            .and(wiremock::matchers::body_partial_json(
-                serde_json::json!({"method": "eth_getTransactionReceipt"}),
-            ))
+            .and(body_string_contains("eth_getTransactionReceipt"))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(server)
             .await;
@@ -267,9 +276,7 @@ mod tests {
             "result": block_hex
         });
         Mock::given(method("POST"))
-            .and(wiremock::matchers::body_partial_json(
-                serde_json::json!({"method": "eth_blockNumber"}),
-            ))
+            .and(body_string_contains("eth_blockNumber"))
             .respond_with(ResponseTemplate::new(200).set_body_json(resp))
             .mount(server)
             .await;
@@ -287,7 +294,13 @@ mod tests {
         })
     }
 
-    fn transfer_log(usdc: &str, topic0: &str, from: &str, to: &str, value_hex32: &str) -> serde_json::Value {
+    fn transfer_log(
+        usdc: &str,
+        topic0: &str,
+        from: &str,
+        to: &str,
+        value_hex32: &str,
+    ) -> serde_json::Value {
         serde_json::json!({
             "address": usdc,
             "topics": [topic0, from, to],
@@ -299,7 +312,10 @@ mod tests {
     async fn test_receipt_null_is_pending() {
         let server = MockServer::start().await;
         let resp = serde_json::json!({"jsonrpc":"2.0","id":1,"result": null});
-        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(resp)).mount(&server).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(resp))
+            .mount(&server)
+            .await;
 
         let res = verify_tx(
             &mk_client(),
@@ -363,7 +379,13 @@ mod tests {
         let server = MockServer::start().await;
         // A log for wrong token or wrong to
         let wrong_to = format!("0x{:0>64}", "beef"); // not our recipient
-        let log = transfer_log(USDC_BASE, TRANSFER_TOPIC, "0x000000000000000000000000000000000000000000000000000000000000000a", &wrong_to, "0x0000000000000000000000000000000000000000000000000000000002faf080");
+        let log = transfer_log(
+            USDC_BASE,
+            TRANSFER_TOPIC,
+            "0x000000000000000000000000000000000000000000000000000000000000000a",
+            &wrong_to,
+            "0x0000000000000000000000000000000000000000000000000000000002faf080",
+        );
         let rec = receipt_json("0x1", "0x100", vec![log]);
         mount_receipt(&server, rec).await;
         mount_block_number(&server, "0x102").await; // 2+ confs
@@ -379,7 +401,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(res, VerifyResult::Failed("no matching USDC transfer in tx".to_string()));
+        assert_eq!(
+            res,
+            VerifyResult::Failed("no matching USDC transfer in tx".to_string())
+        );
     }
 
     #[tokio::test]
@@ -387,9 +412,14 @@ mod tests {
         let server = MockServer::start().await;
         let good_to = format!("0x000000000000000000000000{:0>40}", "0001"); // last 20 bytes = recipient
         let wrong_from = format!("0x000000000000000000000000{:0>40}", "dead");
-        let good_from = format!("0x000000000000000000000000{:0>40}", "0002");
-        // log with correct to but wrong from
-        let log = transfer_log(USDC_BASE, TRANSFER_TOPIC, &wrong_from, &good_to, "0x0000000000000000000000000000000000000000000000000000000002faf080");
+        // log with correct to but wrong from (payer check happens after recipient filter)
+        let log = transfer_log(
+            USDC_BASE,
+            TRANSFER_TOPIC,
+            &wrong_from,
+            &good_to,
+            "0x0000000000000000000000000000000000000000000000000000000002faf080",
+        );
         let rec = receipt_json("0x1", "0x100", vec![log]);
         mount_receipt(&server, rec).await;
         mount_block_number(&server, "0x102").await;
@@ -414,7 +444,13 @@ mod tests {
         let to_topic = format!("0x000000000000000000000000{:0>40}", "0001");
         let from_topic = format!("0x000000000000000000000000{:0>40}", "0002");
         // value = 1 USDC (1_000_000 micros) < 50
-        let log = transfer_log(USDC_BASE, TRANSFER_TOPIC, &from_topic, &to_topic, "0x00000000000000000000000000000000000000000000000000000000000f4240");
+        let log = transfer_log(
+            USDC_BASE,
+            TRANSFER_TOPIC,
+            &from_topic,
+            &to_topic,
+            "0x00000000000000000000000000000000000000000000000000000000000f4240",
+        );
         let rec = receipt_json("0x1", "0x100", vec![log]);
         mount_receipt(&server, rec).await;
         mount_block_number(&server, "0x102").await;
@@ -439,7 +475,13 @@ mod tests {
         let to_topic = format!("0x000000000000000000000000{:0>40}", "0001");
         let from_topic = format!("0x000000000000000000000000{:0>40}", "0002");
         // value = 100 USDC
-        let log = transfer_log(USDC_BASE, TRANSFER_TOPIC, &from_topic, &to_topic, "0x0000000000000000000000000000000000000000000000000000000005f5e100");
+        let log = transfer_log(
+            USDC_BASE,
+            TRANSFER_TOPIC,
+            &from_topic,
+            &to_topic,
+            "0x0000000000000000000000000000000000000000000000000000000005f5e100",
+        );
         let rec = receipt_json("0x1", "0x100", vec![log]);
         mount_receipt(&server, rec).await;
         mount_block_number(&server, "0x102").await;
@@ -456,7 +498,10 @@ mod tests {
         .unwrap();
 
         match res {
-            VerifyResult::Ok { paid_amount, block_number } => {
+            VerifyResult::Ok {
+                paid_amount,
+                block_number,
+            } => {
                 assert_eq!(paid_amount, 100_000_000);
                 assert_eq!(block_number, 0x100);
             }
@@ -472,9 +517,21 @@ mod tests {
         let bad_recipient_topic = format!("0x000000000000000000000000{:0>40}", "beef");
 
         // First log: to wrong recipient (should be skipped)
-        let log1 = transfer_log(USDC_BASE, TRANSFER_TOPIC, &good_payer_topic, &bad_recipient_topic, "0x0000000000000000000000000000000000000000000000000000000002faf080");
+        let log1 = transfer_log(
+            USDC_BASE,
+            TRANSFER_TOPIC,
+            &good_payer_topic,
+            &bad_recipient_topic,
+            "0x0000000000000000000000000000000000000000000000000000000002faf080",
+        );
         // Second log: correct to, sufficient amount (this must be chosen)
-        let log2 = transfer_log(USDC_BASE, TRANSFER_TOPIC, &good_payer_topic, &good_recipient_topic, "0x0000000000000000000000000000000000000000000000000000000002faf080");
+        let log2 = transfer_log(
+            USDC_BASE,
+            TRANSFER_TOPIC,
+            &good_payer_topic,
+            &good_recipient_topic,
+            "0x0000000000000000000000000000000000000000000000000000000002faf080",
+        );
         let rec = receipt_json("0x1", "0x200", vec![log1, log2]);
         mount_receipt(&server, rec).await;
         mount_block_number(&server, "0x202").await;
@@ -504,28 +561,41 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn test_real_base_usdc_transfer_ok_and_insufficient() {
-        let rpc_url = std::env::var("RPC_URL")
-            .unwrap_or_else(|_| "https://mainnet.base.org".to_string());
+        let rpc_url =
+            std::env::var("RPC_URL").unwrap_or_else(|_| "https://mainnet.base.org".to_string());
 
-        // === UPDATE THESE THREE LINES WITH A REAL TX FROM BASESCAN ===
-        // Example (replace): a tx that transferred exactly (or more) 50 USDC to RECIPIENT from PAYER.
-        let tx_hash = "0x0000000000000000000000000000000000000000000000000000000000000000"; // placeholder — will fail until replaced
-        let payer: Address = "0x0000000000000000000000000000000000000001".parse().unwrap();
-        let recipient: Address = "0x0000000000000000000000000000000000000002".parse().unwrap();
-        let expected: u128 = 50_000_000;
+        // === UPDATE THESE WITH A REAL TX FROM BASESCAN ===
+        // The tx must be a USDC Transfer on Base where `from == payer`, `to == recipient`,
+        // and the transferred value (in micros) is what you will use for the expected in the Ok case.
+        let tx_hash = "0x7a941414db3a024b593e4def9154f0a8697e2e9a9afbcbf9870e03678325f361";
+        let payer: Address = "0x87aa73f6ce6d5e0fb9875e609a7227445968bbaf"
+            .parse()
+            .unwrap();
+        let recipient: Address = "0x0d275a5eb4bd2ff72447359263988463b15d37c9"
+            .parse()
+            .unwrap();
+
+        // For a 1 USDC send, use 1_000_000. If you sent 50 USDC use 50_000_000 etc.
+        // The Ok call must use an expected <= actual transferred amount.
+        let expected_ok: u128 = 1_000_000; // 1 USDC in micros — adjust to match what the tx actually sent
 
         let client = reqwest::Client::new();
 
-        // Happy path (adjust expected down if the real tx sent less, or use the actual amount)
-        let res = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, 1).await; // small expected so it can pass a tiny test transfer
-        // We don't assert Ok here because placeholder tx will produce Pending or error;
-        // the point of the test is that when you plug in a real matching tx it returns Ok.
-        println!("Real tx verify result (placeholder will usually be Pending or error): {:?}", res);
+        let res = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, expected_ok)
+            .await
+            .expect("RPC call should succeed");
+        assert!(
+            matches!(res, VerifyResult::Ok { .. }),
+            "real tx with sufficient amount must verify as Ok"
+        );
 
-        // Demonstrate the insufficient path: ask for more than any real transfer would satisfy with wrong amount.
-        let res2 = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, u128::MAX).await;
-        // With placeholder this is not meaningful; when real tx plugged in:
-        // assert!(matches!(res2, Ok(VerifyResult::Failed(m)) if m.contains("insufficient")));
-        println!("Real tx insufficient probe result: {:?}", res2);
+        // Insufficient path: asking for more than was transferred must produce the specific failure.
+        let res2 = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, u128::MAX)
+            .await
+            .expect("RPC call should succeed");
+        assert!(
+            matches!(res2, VerifyResult::Failed(m) if m.contains("insufficient")),
+            "asking for u128::MAX must fail with insufficient amount"
+        );
     }
 }

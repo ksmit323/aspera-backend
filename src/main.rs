@@ -14,6 +14,8 @@ use tracing::{error, info};
 pub(crate) struct AppState {
     pub(crate) db: SqlitePool,
     pub(crate) recipient: String,
+    #[allow(dead_code)]
+    pub(crate) rpc_url: String, // loaded for verifier (M4+); fail-fast at startup per M4 scope. Unused until submit-tx/polling wire in M5.
 }
 
 #[get("/health")]
@@ -72,6 +74,14 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    let rpc_url = match env::var("RPC_URL") {
+        Ok(u) if !u.trim().is_empty() => u,
+        _ => {
+            error!("RPC_URL env var is required (Base mainnet RPC, e.g. https://mainnet.base.org or Alchemy)");
+            std::process::exit(1);
+        }
+    };
+
     info!("Starting Aspera backend on port {}", port);
 
     // Initialize database
@@ -86,7 +96,7 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    let state = AppState { db, recipient };
+    let state = AppState { db, recipient, rpc_url };
 
     info!("Server running on port {}", port);
 
