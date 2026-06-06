@@ -175,7 +175,7 @@ pub async fn create_order(
         token_contract: chain::USDC_BASE.to_string(),
         chain_id: chain::CHAIN_ID,
         amount_micros: expected_amount,
-        amount_display: "50.00".to_string(),
+        amount_display: chain::EXPECTED_AMOUNT_DISPLAY.to_string(),
         sign_message,
     };
 
@@ -328,7 +328,7 @@ pub async fn submit_tx(
         crate::verifier::VerifyResult::Pending => {
             // 5. Still pending -> 202, stay submitted for polling
             HttpResponse::Accepted().json(serde_json::json!({
-                "status": "submitted",
+                "status": OrderStatus::Submitted.as_str(),
                 "message": "tx not yet mined"
             }))
         }
@@ -337,7 +337,7 @@ pub async fn submit_tx(
                 return resp;
             }
             HttpResponse::UnprocessableEntity().json(serde_json::json!({
-                "status": "failed",
+                "status": OrderStatus::Failed.as_str(),
                 "message": reason
             }))
         }
@@ -351,7 +351,7 @@ pub async fn submit_tx(
                     Err(resp) => return resp,
                 };
             HttpResponse::Ok().json(serde_json::json!({
-                "status": "paid",
+                "status": OrderStatus::Paid.as_str(),
                 "download_token": download_token,
                 "expires_at": expires_at
             }))
@@ -437,8 +437,14 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                             // Only mutate the in-memory copy (used for the final response) after the write succeeded.
                             // (The heavy lifting was done by the helper.)
                             order.status = OrderStatus::Paid;
-                            order.paid_amount = Some(i64::try_from(paid_amount).unwrap_or(0));
-                            order.block_number = Some(i64::try_from(block_number).unwrap_or(0));
+                            order.paid_amount = Some(
+                                i64::try_from(paid_amount)
+                                    .expect("record_order_paid validated this"),
+                            );
+                            order.block_number = Some(
+                                i64::try_from(block_number)
+                                    .expect("record_order_paid validated this"),
+                            );
                             order.download_token = Some(download_token);
                             order.token_expires_at = Some(expires_at);
                             order.paid_at = Some(chrono::Utc::now().timestamp());
@@ -449,22 +455,8 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                     // Garbage/invalid tx_hash or verifier failure (e.g. receipt null on wrong chain).
                     // Mark failed so the order is not trapped in 'submitted' forever.
                     let reason = format!("tx verification failed: {}", e);
-                    if let Err(db_e) =
-                        sqlx::query("UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?")
-                            .bind(OrderStatus::Failed.as_str())
-                            .bind(&reason)
-                            .bind(&order.id)
-                            .execute(&state.db)
-                            .await
-                    {
-                        error!(
-                            "failed to persist failed status for order {}: {}",
-                            order.id, db_e
-                        );
-                        return HttpResponse::InternalServerError().json(serde_json::json!({
-                            "error": "internal_error",
-                            "message": "failed to persist order state"
-                        }));
+                    if let Err(resp) = record_order_failed(&state.db, &order.id, reason.clone()).await {
+                        return resp;
                     }
                     order.status = OrderStatus::Failed;
                     order.failure_reason = Some(reason);

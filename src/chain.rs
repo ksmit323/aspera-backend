@@ -2,9 +2,6 @@
 //!
 //! These provide a single source of truth for contract addresses, topics, amounts,
 //! and limits used by the verifier, order creation, and download logic.
-//! Keeping them here avoids magic literals scattered across the codebase.
-
-#![allow(dead_code)]
 
 /// USDC token contract address on Base mainnet (ERC-20).
 pub const USDC_BASE: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -23,6 +20,9 @@ pub const MIN_CONFIRMATIONS: u64 = 2;
 /// Expected payment amount in micro-USDC (50.00 USD).
 /// Used for order creation and verification (strict >= check).
 pub const EXPECTED_AMOUNT_MICROS: u64 = 50_000_000;
+
+/// Human-readable display string for the expected amount (used only in responses).
+pub const EXPECTED_AMOUNT_DISPLAY: &str = "50.00";
 
 /// Maximum number of times a download token can be used (3 attempts).
 pub const DOWNLOAD_MAX_ATTEMPTS: i64 = 3;
