@@ -1,3 +1,13 @@
+//! Order lifecycle handlers: create, submit-tx, and status polling.
+//!
+//! Implements the core payment flow from PAYMENT_PLAN.md §3:
+//! - `POST /api/orders` creates a pending order and returns the sign message.
+//! - `POST /api/orders/{id}/submit-tx` does the CAS + signature check + on-chain verify.
+//! - `GET /api/orders/{id}` is the polling endpoint (re-verifies while submitted).
+//!
+//! Status is modeled with `OrderStatus` (single source of truth) but stored as
+//! string in SQLite for simplicity.
+
 use actix_web::{get, post, web, HttpResponse, Responder};
 use alloy_primitives::Address;
 use rand::rngs::OsRng;
@@ -8,11 +18,14 @@ use tracing::error;
 use crate::chain;
 use crate::AppState;
 
+/// Request body for `POST /api/orders`.
 #[derive(Deserialize)]
 pub struct CreateOrderRequest {
     wallet_address: String,
 }
 
+/// Successful response for order creation (201).
+/// Contains everything the buyer needs to construct and sign the USDC transfer.
 #[derive(Serialize)]
 pub struct CreateOrderResponse {
     order_id: String,
@@ -30,8 +43,11 @@ struct SubmitTxRequest {
     signature: String,
 }
 
-// Order model (sqlx::FromRow over the orders table).
-// Status is stored as string (per DB design); comparisons use the string form directly.
+/// Database row for an order.
+///
+/// Most fields are `Option` because they are populated later in the lifecycle
+/// (after submit-tx + verification succeeds). `status` is an enum for type safety
+/// in Rust code but round-trips through the DB as a lowercase string.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Order {
     pub id: String,
@@ -95,10 +111,22 @@ impl TryFrom<String> for OrderStatus {
     }
 }
 
+/// Basic syntactic validation for an Ethereum address.
+///
+/// Requires exactly "0x" + 40 hex digits. Does **not** perform checksum validation
+/// (EIP-55). All addresses are lowercased before storage and comparison.
 pub fn validate_wallet_address(addr: &str) -> bool {
     addr.len() == 42 && addr.starts_with("0x") && addr[2..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// `POST /api/orders`
+///
+/// Creates a new pending order for the given wallet. Returns 201 with the
+/// `sign_message` the buyer must sign (EIP-191 personal_sign of "aspera.dev order {id}").
+///
+/// The amount is currently fixed (see `chain::EXPECTED_AMOUNT_MICROS`).
+/// Only basic address syntax is validated here; the real payer check happens
+/// later in submit-tx via signature recovery + on-chain Transfer log.
 #[post("/api/orders")]
 pub async fn create_order(
     body: web::Json<CreateOrderRequest>,
@@ -154,9 +182,7 @@ pub async fn create_order(
     HttpResponse::Created().json(response)
 }
 
-// --- M5: submit-tx and polling handlers (wiring signature + verifier) ---
-// Per PAYMENT_PLAN §3 exactly. Small helpers for token gen + load to avoid repetition
-// while keeping logic concrete and focused. No extra modules or traits.
+// --- submit-tx and polling handlers (wiring signature + verifier) ---
 
 async fn load_order(db: &sqlx::SqlitePool, id: &str) -> Result<Option<Order>, sqlx::Error> {
     sqlx::query_as("SELECT * FROM orders WHERE id = ?")
@@ -165,6 +191,8 @@ async fn load_order(db: &sqlx::SqlitePool, id: &str) -> Result<Option<Order>, sq
         .await
 }
 
+/// Generates a one-time-use 256-bit download token (32 random bytes, hex encoded).
+/// Uses OsRng for cryptographic quality (never `thread_rng` or predictable source).
 fn generate_download_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
@@ -178,13 +206,12 @@ async fn record_order_failed(
     order_id: &str,
     reason: String,
 ) -> Result<(), HttpResponse> {
-    if let Err(e) =
-        sqlx::query("UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?")
-            .bind(OrderStatus::Failed.as_str())
-            .bind(&reason)
-            .bind(order_id)
-            .execute(db)
-            .await
+    if let Err(e) = sqlx::query("UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?")
+        .bind(OrderStatus::Failed.as_str())
+        .bind(&reason)
+        .bind(order_id)
+        .execute(db)
+        .await
     {
         error!(
             "failed to persist failed status for order {}: {}",
@@ -270,6 +297,19 @@ async fn record_order_paid(
     Ok((download_token, expires_at))
 }
 
+/// `POST /api/orders/{id}/submit-tx`
+///
+/// The heart of the payment flow (exact 7-step sequence from the plan):
+/// 1. Load order, must be pending.
+/// 2. Recover signer from the provided signature over the canonical message.
+/// 3. CAS update to 'submitted' (409 on conflict / already claimed tx_hash).
+/// 4. Run on-chain verifier (M4).
+/// 5. Pending → 202 (frontend should poll).
+/// 6. Failed → 422 + persisted failure_reason.
+/// 7. Ok → mint one-time download token (32 random bytes hex), set expiry, return 200.
+///
+/// A bad `tx_hash` (wrong chain, never-mined, etc.) will cause the order to be
+/// transitioned to 'failed' on the next poll (see `get_order`).
 #[post("/api/orders/{id}/submit-tx")]
 pub async fn submit_tx(
     path: web::Path<String>,
@@ -333,15 +373,14 @@ pub async fn submit_tx(
     let tx_hash = body.tx_hash.to_lowercase();
 
     // 3. CAS to submitted (UNIQUE on tx_hash + status guard gives 409 on replay)
-    let cas_result = sqlx::query(
-        "UPDATE orders SET tx_hash = ?, status = ? WHERE id = ? AND status = ?",
-    )
-    .bind(&tx_hash)
-    .bind(OrderStatus::Submitted.as_str())
-    .bind(&order.id)
-    .bind(OrderStatus::Pending.as_str())
-    .execute(&state.db)
-    .await;
+    let cas_result =
+        sqlx::query("UPDATE orders SET tx_hash = ?, status = ? WHERE id = ? AND status = ?")
+            .bind(&tx_hash)
+            .bind(OrderStatus::Submitted.as_str())
+            .bind(&order.id)
+            .bind(OrderStatus::Pending.as_str())
+            .execute(&state.db)
+            .await;
 
     match cas_result {
         Ok(res) if res.rows_affected() == 0 => {
@@ -435,6 +474,13 @@ pub async fn submit_tx(
     }
 }
 
+/// `GET /api/orders/{id}` (polling endpoint)
+///
+/// Returns current status + `download_token` (null unless paid).
+///
+/// If the order is still 'submitted', this re-runs the on-chain verifier
+/// (cheap 2-RPC call) and may transition the state to paid or failed.
+/// This is how the frontend learns that the tx finally confirmed.
 #[get("/api/orders/{id}")]
 pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> impl Responder {
     let order_id = path.into_inner();
@@ -518,14 +564,13 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                     // Garbage/invalid tx_hash or verifier failure (e.g. receipt null on wrong chain).
                     // Mark failed so the order is not trapped in 'submitted' forever.
                     let reason = format!("tx verification failed: {}", e);
-                    if let Err(db_e) = sqlx::query(
-                        "UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?",
-                    )
-                    .bind(OrderStatus::Failed.as_str())
-                    .bind(&reason)
-                    .bind(&order.id)
-                    .execute(&state.db)
-                    .await
+                    if let Err(db_e) =
+                        sqlx::query("UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?")
+                            .bind(OrderStatus::Failed.as_str())
+                            .bind(&reason)
+                            .bind(&order.id)
+                            .execute(&state.db)
+                            .await
                     {
                         error!(
                             "failed to persist failed status for order {}: {}",

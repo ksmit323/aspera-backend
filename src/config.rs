@@ -1,3 +1,9 @@
+//! Application configuration loaded from the environment.
+//!
+//! All required variables are validated at startup (with clear error messages and
+//! process exit on fatal misconfiguration). This centralizes what used to be
+//! scattered logic in main.rs.
+
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,9 +15,10 @@ use tracing::warn;
 use crate::orders;
 
 /// Configuration loaded from environment at startup.
-/// Centralizes all env parsing, validation, defaults, and construction of shared resources
-/// (http client, parsed address, PathBuf for binary).
-/// main.rs remains a tiny bootstrap.
+///
+/// Centralizes parsing of all environment variables, construction of the shared
+/// `reqwest::Client` (with timeout), address parsing, and `PathBuf` handling for
+/// the downloadable binary.
 #[derive(Clone)]
 pub struct Config {
     pub database_url: String,
@@ -24,6 +31,14 @@ pub struct Config {
 }
 
 impl Config {
+    /// Loads and validates configuration from the process environment.
+    ///
+    /// - `DATABASE_URL`, `RPC_URL`, `RECIPIENT_WALLET`, `BINARY_PATH` are effectively required.
+    /// - `RECIPIENT_WALLET` must pass `orders::validate_wallet_address`.
+    /// - Fatal problems cause `eprintln!` + `std::process::exit(1)` (classic for bootstrap).
+    /// - Non-fatal problems (missing optional `BINARY_PATH` or file not present) only warn.
+    ///
+    /// The returned `http_client` has a 10s timeout to avoid pinning actix workers.
     pub fn from_env() -> Self {
         let port = env::var("PORT")
             .ok()

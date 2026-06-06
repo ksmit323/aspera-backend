@@ -1,3 +1,14 @@
+//! Aspera backend entry point (actix-web).
+//!
+//! This file is intentionally kept as a minimal bootstrap:
+//! - Initialize tracing and dotenv
+//! - Load configuration (see `config` module)
+//! - Initialize DB
+//! - Assemble AppState
+//! - Hand off to the server runner
+//!
+//! All business logic lives in the feature modules (orders, download, verifier, etc.).
+
 mod chain;
 mod config;
 mod db;
@@ -12,6 +23,10 @@ use sqlx::SqlitePool;
 use std::path::PathBuf;
 use tracing::info;
 
+/// Shared application state passed to all request handlers via `web::Data`.
+///
+/// Constructed once at startup in `main`. Handlers access the DB pool,
+/// recipient details (for verification), RPC client, and binary path.
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) db: SqlitePool,
@@ -22,6 +37,10 @@ pub(crate) struct AppState {
     pub(crate) binary_path: PathBuf,         // from BINARY_PATH env; used only by download handler
 }
 
+/// Application entry point.
+///
+/// Any fatal misconfiguration (missing required env vars) will cause an early exit
+/// with a clear message.
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt::init();

@@ -1,8 +1,16 @@
-// Pure on-chain verifier module (M4).
-// Implements exactly the 2-RPC + Transfer-log decode + 2-confirmation + multi-log
-// logic from PAYMENT_PLAN.md §4. Returns Pending / Failed(reason) / Ok.
-// Intentionally not wired into any handler or AppState usage yet (wiring is M5).
-// The allow + this comment keeps cargo build clean with zero warnings per CODING_STYLE.
+//! On-chain payment verifier (M4).
+//!
+//! Talks directly to a Base RPC node (no indexer) using exactly two calls:
+//! `eth_getTransactionReceipt` + `eth_blockNumber`.
+//!
+//! It looks for a USDC `Transfer` log (by topic + contract + recipient) rather than
+//! parsing tx input. This works for direct transfers, aggregators, Safe, 4337, etc.
+//!
+//! Returns `VerifyResult` so callers can decide whether to keep the order in
+//! "submitted" (poll again) or move it to paid/failed.
+//!
+//! Intentionally pure; the only side effects are the two HTTP calls.
+
 #![allow(dead_code)]
 
 use alloy_primitives::Address;

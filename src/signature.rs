@@ -1,6 +1,12 @@
-// Pure EIP-191 personal_sign recovery (secp256k1 / k256).
-// Used for front-run defense at submit-tx time (M5+). Not wired into handlers yet (per M3).
-// The public API is tested here; allow(dead_code) until called from orders.rs in later milestone.
+//! EIP-191 `personal_sign` recovery using the `k256` crate.
+//!
+//! This is the front-run protection for submit-tx (M5).
+//! A buyer must prove they control the `wallet_address` they gave when creating
+//! the order by signing the exact message "aspera.dev order {uuid}".
+//!
+//! The implementation is intentionally pure (no side effects, easy to unit test).
+//! It is currently only called from `orders::submit_tx` and `get_order` (poll path).
+
 #![allow(dead_code)]
 
 use alloy_primitives::{keccak256, Address};

@@ -1,7 +1,12 @@
-// Download endpoint (M6).
-// Validates the token from a paid order, atomically increments the usage count (capped at 3),
-// and streams the binary using actix-files NamedFile.
-// Replaces the previous stub in main.rs. No license/activation logic (deferred).
+//! Download endpoint (`GET /api/download?token=...`).
+//!
+//! After a successful payment the buyer receives a one-time token.
+//! This handler:
+//! - Validates the token (exists, not expired, attempts remaining).
+//! - Atomically claims one use (the WHERE clause in the UPDATE prevents races).
+//! - Streams the binary tarball with the correct Content-Disposition.
+//!
+//! Max 3 attempts and 24h expiry are defined in `chain` (not magic numbers).
 
 use actix_web::{get, web, Either, HttpResponse};
 use serde::Deserialize;
@@ -15,6 +20,16 @@ struct DownloadQuery {
     token: String,
 }
 
+/// Serves the paid binary if (and only if) the token is still valid.
+/// 
+/// Returns:
+/// - 200 + file stream on success (increments download_count atomically).
+/// - 404 for unknown token.
+/// - 410 Gone when expired or all attempts used.
+/// - 500 on internal problems (never leaks a token the buyer can't actually use).
+///
+/// The file name in the Content-Disposition header is derived from `BINARY_PATH`
+/// so the same code works for future platform builds.
 #[get("/api/download")]
 pub async fn download(
     query: web::Query<DownloadQuery>,
