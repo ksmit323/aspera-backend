@@ -68,10 +68,16 @@ pub async fn download(
     // consume one of the buyer's 3 allowed downloads.
     let file = match actix_files::NamedFile::open_async(&state.binary_path).await {
         Ok(f) => {
+            // Derive filename from BINARY_PATH so macOS/Windows builds don't break the header.
+            let filename = std::path::Path::new(&state.binary_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download")
+                .to_string();
             let disposition = actix_web::http::header::ContentDisposition {
                 disposition: actix_web::http::header::DispositionType::Attachment,
                 parameters: vec![actix_web::http::header::DispositionParam::Filename(
-                    "aspera-linux-x64.tar.gz".to_string(),
+                    filename,
                 )],
             };
             f.set_content_disposition(disposition)
