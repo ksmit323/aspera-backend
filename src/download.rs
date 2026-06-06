@@ -83,7 +83,7 @@ pub async fn download(
             f.set_content_disposition(disposition)
         }
         Err(e) => {
-            error!("failed to open BINARY_PATH {}: {}", state.binary_path, e);
+            error!("failed to open BINARY_PATH {}: {}", state.binary_path.display(), e);
             return Either::Right(HttpResponse::InternalServerError().json(serde_json::json!({
                 "error": "internal_error",
                 "message": "failed to serve file"
