@@ -1,0 +1,87 @@
+use std::env;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use alloy_primitives::Address;
+use reqwest::Client;
+use tracing::warn;
+
+use crate::orders;
+
+/// Configuration loaded from environment at startup.
+/// Centralizes all env parsing, validation, defaults, and construction of shared resources
+/// (http client, parsed address, PathBuf for binary).
+/// main.rs remains a tiny bootstrap.
+#[derive(Clone)]
+pub struct Config {
+    pub database_url: String,
+    pub port: u16,
+    pub recipient: String,
+    pub recipient_address: Address,
+    pub rpc_url: String,
+    pub http_client: Client,
+    pub binary_path: PathBuf,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        let port = env::var("PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(3001);
+
+        let database_url =
+            env::var("DATABASE_URL").unwrap_or_else(|_| String::from("sqlite:./aspera.db"));
+
+        let recipient = match env::var("RECIPIENT_WALLET") {
+            Ok(w) if orders::validate_wallet_address(&w) => w.to_lowercase(),
+            _ => {
+                eprintln!("RECIPIENT_WALLET env var is required and must be a valid 0x-prefixed 40-hex address");
+                std::process::exit(1);
+            }
+        };
+
+        // Pre-parse once. The string form is still needed for JSON responses and logs.
+        let recipient_address: Address = recipient
+            .parse()
+            .expect("RECIPIENT_WALLET was validated as a well-formed address at startup");
+
+        let rpc_url = match env::var("RPC_URL") {
+            Ok(u) if !u.trim().is_empty() => u,
+            _ => {
+                eprintln!("RPC_URL env var is required (Base mainnet RPC, e.g. https://mainnet.base.org or Alchemy)");
+                std::process::exit(1);
+            }
+        };
+
+        // One Client for the process (holds connection pool, DNS, etc.). Clone is cheap and shares it.
+        // Timeout prevents a slow/hung RPC from pinning an actix worker indefinitely.
+        let http_client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("failed to build reqwest client");
+
+        let binary_path: PathBuf = env::var("BINARY_PATH")
+            .unwrap_or_else(|_| {
+                warn!("BINARY_PATH env var not set; download endpoint will fail until configured");
+                "./aspera-linux-x64.tar.gz".to_string()
+            })
+            .into();
+        if !binary_path.exists() {
+            warn!(
+                "BINARY_PATH file does not exist at startup: {}",
+                binary_path.display()
+            );
+        }
+
+        Self {
+            database_url,
+            port,
+            recipient,
+            recipient_address,
+            rpc_url,
+            http_client,
+            binary_path,
+        }
+    }
+}
