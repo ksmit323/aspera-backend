@@ -4,5 +4,4 @@
 *.log
 .DS_Store
 
-aspera.db
-aspera.db-wal
+aspera.db*
