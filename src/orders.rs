@@ -1,4 +1,7 @@
-use actix_web::{post, web, HttpResponse, Responder};
+use actix_web::{get, post, web, HttpResponse, Responder};
+use alloy_primitives::Address;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
@@ -19,6 +22,12 @@ pub struct CreateOrderResponse {
     amount_micros: i64,
     amount_display: String,
     sign_message: String,
+}
+
+#[derive(Deserialize)]
+struct SubmitTxRequest {
+    tx_hash: String,
+    signature: String,
 }
 
 // Order and OrderStatus are declared per M2 spec (full table mapping + enum for status).
@@ -132,4 +141,323 @@ pub async fn create_order(
     };
 
     HttpResponse::Created().json(response)
+}
+
+// --- M5: submit-tx and polling handlers (wiring signature + verifier) ---
+// Per PAYMENT_PLAN §3 exactly. Small helpers for token gen + load to avoid repetition
+// while keeping logic concrete and focused. No extra modules or traits.
+
+async fn load_order(db: &sqlx::SqlitePool, id: &str) -> Result<Option<Order>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM orders WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+fn generate_download_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[post("/api/orders/{id}/submit-tx")]
+pub async fn submit_tx(
+    path: web::Path<String>,
+    body: web::Json<SubmitTxRequest>,
+    state: web::Data<AppState>,
+) -> impl Responder {
+    let order_id = path.into_inner();
+
+    let order = match load_order(&state.db, &order_id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            return HttpResponse::NotFound().json(serde_json::json!({
+                "error": "not_found",
+                "message": "order not found"
+            }));
+        }
+        Err(e) => {
+            error!("failed to load order {}: {}", order_id, e);
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "failed to load order"
+            }));
+        }
+    };
+
+    if order.status != "pending" {
+        return HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "invalid_status",
+            "message": "order must be in pending state"
+        }));
+    }
+
+    let sign_message = format!("aspera.dev order {}", order.id);
+    let recovered = match crate::signature::recover_signer(&sign_message, &body.signature) {
+        Ok(addr) => addr,
+        Err(_) => {
+            return HttpResponse::Unauthorized().json(serde_json::json!({
+                "error": "invalid_signature",
+                "message": "signature recovery failed"
+            }));
+        }
+    };
+
+    let wallet_addr: Address = match order.wallet_address.parse() {
+        Ok(a) => a,
+        Err(_) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "corrupt wallet address in order"
+            }));
+        }
+    };
+
+    if recovered != wallet_addr {
+        return HttpResponse::Unauthorized().json(serde_json::json!({
+            "error": "signature_mismatch",
+            "message": "recovered signer does not match order wallet_address"
+        }));
+    }
+
+    let tx_hash = body.tx_hash.to_lowercase();
+
+    // 3. CAS to submitted (UNIQUE on tx_hash + status guard gives 409 on replay)
+    let cas_result = sqlx::query(
+        "UPDATE orders SET tx_hash = ?, status = 'submitted' WHERE id = ? AND status = 'pending'",
+    )
+    .bind(&tx_hash)
+    .bind(&order.id)
+    .execute(&state.db)
+    .await;
+
+    match cas_result {
+        Ok(res) if res.rows_affected() == 0 => {
+            return HttpResponse::Conflict().json(serde_json::json!({
+                "error": "tx_already_claimed",
+                "message": "tx_hash has already been claimed by another order or order is no longer pending"
+            }));
+        }
+        Err(e) => {
+            // UNIQUE(tx_hash) violation catches cross-order replay of a tx (per plan)
+            let is_unique = if let sqlx::Error::Database(db_err) = &e {
+                db_err.message().contains("UNIQUE") || db_err.code().map_or(false, |c| c == "2067")
+            } else {
+                false
+            };
+            if is_unique {
+                return HttpResponse::Conflict().json(serde_json::json!({
+                    "error": "tx_already_claimed",
+                    "message": "tx_hash has already been claimed by another order"
+                }));
+            }
+            error!("CAS submit failed for order {}: {}", order.id, e);
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "failed to submit order"
+            }));
+        }
+        _ => {}
+    }
+
+    // 4. Inline verify (M4)
+    let client = reqwest::Client::new();
+    let recipient_addr: Address = match state.recipient.parse() {
+        Ok(a) => a,
+        Err(_) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "invalid recipient wallet in state"
+            }));
+        }
+    };
+
+    let verify_result = match crate::verifier::verify_tx(
+        &client,
+        &state.rpc_url,
+        &tx_hash,
+        recipient_addr,
+        wallet_addr,
+        order.expected_amount as u128,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            // RPC errors must not mark the order failed (retryable via poll)
+            error!(
+                "verifier error for order {} tx {}: {}",
+                order.id, tx_hash, e
+            );
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                "error": "rpc_error",
+                "message": "temporary failure verifying transaction"
+            }));
+        }
+    };
+
+    match verify_result {
+        crate::verifier::VerifyResult::Pending => {
+            // 5. Still pending -> 202, stay submitted for polling
+            HttpResponse::Accepted().json(serde_json::json!({
+                "status": "submitted",
+                "message": "tx not yet mined"
+            }))
+        }
+        crate::verifier::VerifyResult::Failed(reason) => {
+            // 6. Terminal fail
+            let _ =
+                sqlx::query("UPDATE orders SET status = 'failed', failure_reason = ? WHERE id = ?")
+                    .bind(&reason)
+                    .bind(&order.id)
+                    .execute(&state.db)
+                    .await;
+
+            HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "status": "failed",
+                "message": reason
+            }))
+        }
+        crate::verifier::VerifyResult::Ok {
+            paid_amount,
+            block_number,
+        } => {
+            // 7. Success: mint 32-byte hex token, 24h expiry, mark paid
+            let download_token = generate_download_token();
+            let now = chrono::Utc::now().timestamp();
+            let expires_at = now + 86400;
+
+            let _ = sqlx::query(
+                r#"
+                UPDATE orders SET
+                    status = 'paid',
+                    paid_amount = ?,
+                    block_number = ?,
+                    download_token = ?,
+                    token_expires_at = ?,
+                    paid_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(paid_amount as i64)
+            .bind(block_number as i64)
+            .bind(&download_token)
+            .bind(expires_at)
+            .bind(now)
+            .bind(&order.id)
+            .execute(&state.db)
+            .await;
+
+            HttpResponse::Ok().json(serde_json::json!({
+                "status": "paid",
+                "download_token": download_token,
+                "expires_at": expires_at
+            }))
+        }
+    }
+}
+
+#[get("/api/orders/{id}")]
+pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> impl Responder {
+    let order_id = path.into_inner();
+
+    let mut order = match load_order(&state.db, &order_id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            return HttpResponse::NotFound().json(serde_json::json!({
+                "error": "not_found",
+                "message": "order not found"
+            }));
+        }
+        Err(e) => {
+            error!("failed to load order {}: {}", order_id, e);
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "failed to load order"
+            }));
+        }
+    };
+
+    if order.status == "submitted" {
+        // Re-verify on poll (exactly as specified for GET while submitted)
+        let client = reqwest::Client::new();
+        if let (Ok(recipient_addr), Ok(payer_addr)) = (
+            state.recipient.parse::<Address>(),
+            order.wallet_address.parse::<Address>(),
+        ) {
+            if let Ok(v) = crate::verifier::verify_tx(
+                &client,
+                &state.rpc_url,
+                order.tx_hash.as_deref().unwrap_or(""),
+                recipient_addr,
+                payer_addr,
+                order.expected_amount as u128,
+            )
+            .await
+            {
+                match v {
+                    crate::verifier::VerifyResult::Pending => {}
+                    crate::verifier::VerifyResult::Failed(reason) => {
+                        let _ = sqlx::query(
+                            "UPDATE orders SET status = 'failed', failure_reason = ? WHERE id = ?",
+                        )
+                        .bind(&reason)
+                        .bind(&order.id)
+                        .execute(&state.db)
+                        .await;
+                        order.status = "failed".to_string();
+                        order.failure_reason = Some(reason);
+                    }
+                    crate::verifier::VerifyResult::Ok {
+                        paid_amount,
+                        block_number,
+                    } => {
+                        let download_token = generate_download_token();
+                        let now = chrono::Utc::now().timestamp();
+                        let expires_at = now + 86400;
+
+                        let _ = sqlx::query(
+                            r#"
+                            UPDATE orders SET
+                                status = 'paid',
+                                paid_amount = ?,
+                                block_number = ?,
+                                download_token = ?,
+                                token_expires_at = ?,
+                                paid_at = ?
+                            WHERE id = ?
+                            "#,
+                        )
+                        .bind(paid_amount as i64)
+                        .bind(block_number as i64)
+                        .bind(&download_token)
+                        .bind(expires_at)
+                        .bind(now)
+                        .bind(&order.id)
+                        .execute(&state.db)
+                        .await;
+
+                        order.status = "paid".to_string();
+                        order.paid_amount = Some(paid_amount as i64);
+                        order.block_number = Some(block_number as i64);
+                        order.download_token = Some(download_token);
+                        order.token_expires_at = Some(expires_at);
+                        order.paid_at = Some(now);
+                    }
+                }
+            }
+        }
+    }
+
+    let download_token = if order.status == "paid" {
+        order.download_token.clone()
+    } else {
+        None
+    };
+
+    HttpResponse::Ok().json(serde_json::json!({
+        "order_id": order.id,
+        "status": order.status,
+        "download_token": download_token
+    }))
 }
