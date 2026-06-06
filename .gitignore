@@ -3,3 +3,6 @@
 .env.local
 *.log
 .DS_Store
+
+aspera.db
+aspera.db-wal
