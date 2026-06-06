@@ -182,121 +182,6 @@ pub async fn create_order(
     HttpResponse::Created().json(response)
 }
 
-// --- submit-tx and polling handlers (wiring signature + verifier) ---
-
-async fn load_order(db: &sqlx::SqlitePool, id: &str) -> Result<Option<Order>, sqlx::Error> {
-    sqlx::query_as("SELECT * FROM orders WHERE id = ?")
-        .bind(id)
-        .fetch_optional(db)
-        .await
-}
-
-/// Generates a one-time-use 256-bit download token (32 random bytes, hex encoded).
-/// Uses OsRng for cryptographic quality (never `thread_rng` or predictable source).
-fn generate_download_token() -> String {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
-
-// Small helpers to deduplicate the paid/failure state transitions (used by both submit_tx and get_order).
-// Extracted because the logic was repeated nearly verbatim; improves maintainability without adding public API.
-async fn record_order_failed(
-    db: &sqlx::SqlitePool,
-    order_id: &str,
-    reason: String,
-) -> Result<(), HttpResponse> {
-    if let Err(e) = sqlx::query("UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?")
-        .bind(OrderStatus::Failed.as_str())
-        .bind(&reason)
-        .bind(order_id)
-        .execute(db)
-        .await
-    {
-        error!(
-            "failed to persist failed status for order {}: {}",
-            order_id, e
-        );
-        return Err(HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": "internal_error",
-            "message": "failed to persist order state"
-        })));
-    }
-    Ok(())
-}
-
-async fn record_order_paid(
-    db: &sqlx::SqlitePool,
-    order_id: &str,
-    paid_amount: u128,
-    block_number: u64,
-) -> Result<(String, i64), HttpResponse> {
-    let download_token = generate_download_token();
-    let now = chrono::Utc::now().timestamp();
-    let expires_at = now + chain::DOWNLOAD_TOKEN_EXPIRY_SECS;
-
-    let paid_i = match i64::try_from(paid_amount) {
-        Ok(v) => v,
-        Err(_) => {
-            error!(
-                "paid_amount {} overflows i64 for order {}",
-                paid_amount, order_id
-            );
-            return Err(HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "internal_error",
-                "message": "amount overflow"
-            })));
-        }
-    };
-    let block_i = match i64::try_from(block_number) {
-        Ok(v) => v,
-        Err(_) => {
-            error!(
-                "block_number {} overflows i64 for order {}",
-                block_number, order_id
-            );
-            return Err(HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "internal_error",
-                "message": "block number overflow"
-            })));
-        }
-    };
-
-    if let Err(e) = sqlx::query(
-        r#"
-        UPDATE orders SET
-            status = ?,
-            paid_amount = ?,
-            block_number = ?,
-            download_token = ?,
-            token_expires_at = ?,
-            paid_at = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(OrderStatus::Paid.as_str())
-    .bind(paid_i)
-    .bind(block_i)
-    .bind(&download_token)
-    .bind(expires_at)
-    .bind(now)
-    .bind(order_id)
-    .execute(db)
-    .await
-    {
-        error!(
-            "failed to persist paid state + token for order {}: {}",
-            order_id, e
-        );
-        return Err(HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": "internal_error",
-            "message": "failed to persist order state"
-        })));
-    }
-
-    Ok((download_token, expires_at))
-}
-
 /// `POST /api/orders/{id}/submit-tx`
 ///
 /// The heart of the payment flow (exact 7-step sequence from the plan):
@@ -599,4 +484,127 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
         "status": order.status,
         "download_token": download_token
     }))
+}
+
+// ==============================================================================
+// Private helpers
+//
+// load_order: thin DB accessor
+// generate_download_token: pure token minting (OsRng)
+// record_order_* : the deduplicated paid/failed transition logic (with proper
+//                  error handling and 500-on-persist guards)
+// ==============================================================================
+
+async fn load_order(db: &sqlx::SqlitePool, id: &str) -> Result<Option<Order>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM orders WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// Generates a one-time-use 256-bit download token (32 random bytes, hex encoded).
+/// Uses OsRng for cryptographic quality (never `thread_rng` or predictable source).
+fn generate_download_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+// Small helpers to deduplicate the paid/failure state transitions (used by both
+// submit_tx and get_order). Extracted because the logic was repeated nearly
+// verbatim; improves maintainability without adding public API.
+async fn record_order_failed(
+    db: &sqlx::SqlitePool,
+    order_id: &str,
+    reason: String,
+) -> Result<(), HttpResponse> {
+    if let Err(e) = sqlx::query("UPDATE orders SET status = ?, failure_reason = ? WHERE id = ?")
+        .bind(OrderStatus::Failed.as_str())
+        .bind(&reason)
+        .bind(order_id)
+        .execute(db)
+        .await
+    {
+        error!(
+            "failed to persist failed status for order {}: {}",
+            order_id, e
+        );
+        return Err(HttpResponse::InternalServerError().json(serde_json::json!({
+            "error": "internal_error",
+            "message": "failed to persist order state"
+        })));
+    }
+    Ok(())
+}
+
+async fn record_order_paid(
+    db: &sqlx::SqlitePool,
+    order_id: &str,
+    paid_amount: u128,
+    block_number: u64,
+) -> Result<(String, i64), HttpResponse> {
+    let download_token = generate_download_token();
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = now + chain::DOWNLOAD_TOKEN_EXPIRY_SECS;
+
+    let paid_i = match i64::try_from(paid_amount) {
+        Ok(v) => v,
+        Err(_) => {
+            error!(
+                "paid_amount {} overflows i64 for order {}",
+                paid_amount, order_id
+            );
+            return Err(HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "amount overflow"
+            })));
+        }
+    };
+    let block_i = match i64::try_from(block_number) {
+        Ok(v) => v,
+        Err(_) => {
+            error!(
+                "block_number {} overflows i64 for order {}",
+                block_number, order_id
+            );
+            return Err(HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "block number overflow"
+            })));
+        }
+    };
+
+    if let Err(e) = sqlx::query(
+        r#"
+        UPDATE orders SET
+            status = ?,
+            paid_amount = ?,
+            block_number = ?,
+            download_token = ?,
+            token_expires_at = ?,
+            paid_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(OrderStatus::Paid.as_str())
+    .bind(paid_i)
+    .bind(block_i)
+    .bind(&download_token)
+    .bind(expires_at)
+    .bind(now)
+    .bind(order_id)
+    .execute(db)
+    .await
+    {
+        error!(
+            "failed to persist paid state + token for order {}: {}",
+            order_id, e
+        );
+        return Err(HttpResponse::InternalServerError().json(serde_json::json!({
+            "error": "internal_error",
+            "message": "failed to persist order state"
+        })));
+    }
+
+    Ok((download_token, expires_at))
 }
