@@ -296,7 +296,7 @@ pub async fn submit_tx(
         _ => {}
     }
 
-    // 4. Inline verify (M4) — reuse the pooled client and pre-parsed recipient from AppState
+    // 4. Inline verify — reuse the pooled client and pre-parsed recipient from AppState
     let client = state.http_client.clone();
     let recipient_addr = state.recipient_address;
 
@@ -455,7 +455,9 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                     // Garbage/invalid tx_hash or verifier failure (e.g. receipt null on wrong chain).
                     // Mark failed so the order is not trapped in 'submitted' forever.
                     let reason = format!("tx verification failed: {}", e);
-                    if let Err(resp) = record_order_failed(&state.db, &order.id, reason.clone()).await {
+                    if let Err(resp) =
+                        record_order_failed(&state.db, &order.id, reason.clone()).await
+                    {
                         return resp;
                     }
                     order.status = OrderStatus::Failed;
