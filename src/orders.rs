@@ -13,7 +13,7 @@ use alloy_primitives::Address;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{error, info};
 
 use crate::chain;
 use crate::AppState;
@@ -169,6 +169,8 @@ pub async fn create_order(
         }));
     }
 
+    info!("order created id={} wallet={} amount={}", id, wallet_address, expected_amount);
+
     let response = CreateOrderResponse {
         order_id: id,
         recipient: state.recipient.clone(),
@@ -255,7 +257,11 @@ pub async fn submit_tx(
         }));
     }
 
+    info!("signature verified id={}", order.id);
+
     let tx_hash = body.tx_hash.to_lowercase();
+
+    info!("submit-tx received id={} tx_hash={}", order_id, tx_hash);
 
     // 3. CAS to submitted (UNIQUE on tx_hash + status guard gives 409 on replay)
     let cas_result =
@@ -324,6 +330,8 @@ pub async fn submit_tx(
         }
     };
 
+    info!("verifier result id={} variant={:?}", order.id, verify_result);
+
     match verify_result {
         crate::verifier::VerifyResult::Pending => {
             // 5. Still pending -> 202, stay submitted for polling
@@ -350,6 +358,7 @@ pub async fn submit_tx(
                     Ok(v) => v,
                     Err(resp) => return resp,
                 };
+            info!("order paid id={} paid_amount={} block_number={}", order.id, paid_amount, block_number);
             HttpResponse::Ok().json(serde_json::json!({
                 "status": OrderStatus::Paid.as_str(),
                 "download_token": download_token,

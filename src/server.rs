@@ -22,17 +22,19 @@ async fn health() -> impl Responder {
 }
 
 /// Starts the actix-web HTTP server and blocks until shutdown.
-/// 
+///
 /// The `state` (containing DB pool, RPC client, etc.) is cloned into the request
 /// data for every worker. The server binds to 0.0.0.0 on the given port.
 pub async fn run(state: AppState, port: u16) -> std::io::Result<()> {
     info!("Server running on port {}", port);
 
     HttpServer::new(move || {
+        // Lock CORS to ALLOWED_ORIGIN (from env). Restrict to GET/POST + Content-Type only.
+        let origin = state.allowed_origin.clone();
         let cors = Cors::default()
-            .allow_any_origin()
-            .allow_any_method()
-            .allow_any_header()
+            .allowed_origin(&origin)
+            .allowed_methods(vec!["GET", "POST"])
+            .allowed_headers(vec!["Content-Type"])
             .max_age(3600);
 
         App::new()

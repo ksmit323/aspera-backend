@@ -10,7 +10,7 @@
 
 use actix_web::{get, web, Either, HttpResponse};
 use serde::Deserialize;
-use tracing::error;
+use tracing::{error, info};
 
 use crate::chain;
 use crate::AppState;
@@ -120,6 +120,7 @@ pub async fn download(
     match update {
         Ok(res) if res.rows_affected() == 1 => {
             // Successfully claimed a slot → return the already-opened file.
+            info!("download served id={} count={}", order.id, order.download_count + 1);
             Either::Left(file)
         }
         Ok(_) => {

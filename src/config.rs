@@ -28,6 +28,7 @@ pub struct Config {
     pub rpc_url: String,
     pub http_client: Client,
     pub binary_path: PathBuf,
+    pub allowed_origin: String,
 }
 
 impl Config {
@@ -89,6 +90,11 @@ impl Config {
             );
         }
 
+        let allowed_origin = env::var("ALLOWED_ORIGIN").unwrap_or_else(|_| {
+            warn!("ALLOWED_ORIGIN not set; defaulting to http://localhost:3000 (dev only; lock in prod via M8)");
+            "http://localhost:3000".to_string()
+        });
+
         Self {
             database_url,
             port,
@@ -97,6 +103,7 @@ impl Config {
             rpc_url,
             http_client,
             binary_path,
+            allowed_origin,
         }
     }
 }
