@@ -1,179 +1,227 @@
 # Aspera Backend
 
-Rust-based backend for Aspera with EVM USDC payment indexing.
+A production-grade Rust backend service that enables secure, on-demand USDC payments on Base for one-time purchases of the Aspera desktop application.
+
+Buyers create an order, send USDC directly on-chain to a recipient wallet, prove control of the sending address via an EIP-191 signature, and receive a short-lived, limited-use download token. The service performs real-time on-chain verification without relying on background indexers or third-party payment processors.
 
 ## Features
 
-- **EVM Indexer**: HTTP polling for USDC Transfer events
-- **Payment Verification**: REST API to verify on-chain payments
-- **Multi-chain Support**: Ethereum, Polygon, Arbitrum, Base
-- **PostgreSQL Storage**: Persistent payment records with status tracking
-- **Background Processing**: Indexer runs as async background task
-- **Webhook Support**: External indexer can push events via webhook endpoint
+- **Direct on-chain verification** — No indexer or webhook dependency. Buyers submit a transaction hash and signature; the backend verifies the payment in real time using two RPC calls and ERC-20 `Transfer` log decoding.
+- **Front-run protection** — Every payment submission requires a valid EIP-191 `personal_sign` over a unique message containing the order ID.
+- **One-time download tokens** — Tokens are single-use per download (capped at 3 attempts) with a 24-hour expiry. Tokens are issued only after successful on-chain confirmation.
+- **Atomic delivery** — File serving and download-count increment happen atomically to prevent race conditions or over-delivery.
+- **SQLite with WAL** — Reliable embedded database with write-ahead logging, normal synchronous mode, and busy timeout for concurrent access.
+- **Structured observability** — All major state transitions are logged at `info` level (failures at `warn`/`error`) using the `tracing` crate.
+- **Production CORS & configuration** — Origin-locked CORS, required environment validation at startup, and fail-fast behavior for misconfiguration.
+- **Simple deployment model** — Single binary, local binary storage, designed to run behind Caddy or nginx with TLS.
 
 ## Architecture
 
 ```
-┌─────────────┐      HTTP       ┌──────────┐
-│ EVM Node    │◄───────────────►│ Indexer  │
-│ (USDC)      │   (Polling)     │          │
-└─────────────┘                 └────┬─────┘
-                                     │
-                           ┌─────────▼─────────┐
-                           │ PostgreSQL        │
-                           │ payments table    │
-                           └─────────┬─────────┘
-                                     │
-                           ┌─────────▼─────────┐
-                           │ REST API          │
-                           │ /api/payment/     │
-                           │ /api/webhook/     │
-                           └─────────┬─────────┘
-                                     │
-                           ┌─────────▼─────────┐
-                           │ Frontend          │
-                           └───────────────────┘
+┌──────────────┐     HTTPS      ┌─────────────────────┐
+│  Frontend    │────────────────►│   Aspera Backend    │
+│ (Next.js)    │                │  (Actix-web + Rust) │
+└──────────────┘                └──────────┬──────────┘
+                                           │
+                    ┌──────────────────────┼──────────────────────┐
+                    │                      │                      │
+             ┌──────▼──────┐        ┌──────▼──────┐       ┌──────▼──────┐
+             │   SQLite    │        │  Base RPC   │       │ Local FS    │
+             │  (WAL)      │        │  (Alchemy)  │       │ (Binary)    │
+             └─────────────┘        └─────────────┘       └─────────────┘
 ```
 
-## Quick Start
+The backend exposes four main endpoints and performs all payment validation synchronously inside the request handler that needs it.
 
-### Prerequisites
+## Payment & Delivery Flow
 
-- Rust 1.70+
-- PostgreSQL 14+
-- EVM RPC endpoint (HTTP)
+1. **Create Order** (`POST /api/orders`)
+   - Client sends `wallet_address`.
+   - Backend returns `order_id`, `recipient`, `token_contract`, `chain_id`, `amount_micros`, `amount_display`, and `sign_message` (`"aspera.dev order {id}"`).
 
-### Setup
+2. **On-chain Payment**
+   - Buyer sends the exact (or greater) USDC amount on Base from the declared wallet to the recipient address.
 
-1. **Copy environment config:**
-   ```bash
-   cp .env.example .env
-   # Edit .env with your settings
-   ```
+3. **Submit & Prove** (`POST /api/orders/{id}/submit-tx`)
+   - Client submits `tx_hash` + EIP-191 signature of the `sign_message`.
+   - Backend verifies:
+     - Signature recovers to the order's `wallet_address`.
+     - Transaction receipt exists on Base with ≥2 confirmations.
+     - Receipt status is success.
+     - A `Transfer` event exists from the payer to the recipient for ≥ the expected amount (decoded via `ethabi`).
+   - On success a one-time `download_token` is minted.
 
-2. **Set up database:**
-   ```bash
-   createdb aspera
-   ```
+4. **Download** (`GET /api/download?token=...`)
+   - Token must exist, not be expired, and have remaining uses (< 3).
+   - Backend atomically increments the counter and streams the binary with the correct `Content-Disposition`.
 
-3. **Configure environment:**
-   ```bash
-   # Required
-   DATABASE_URL=postgres://user:pass@localhost/aspera
-   RECIPIENT_WALLET=0xYourWalletAddress
-   
-   # For indexer
-   INDEXER_ENABLED=true
-   RPC_URL=wss://ethereum-rpc.publicnode.com
-   CHAIN_ID=1
-   ```
+All state transitions (order created, tx submitted, signature verified, verification result, order paid, download served) are logged.
 
-4. **Run:**
-   ```bash
-   cargo run --release
-   ```
+## Prerequisites
 
-## API Endpoints
+- Rust (stable toolchain, 2021 edition)
+- SQLite (embedded; no external server required)
+- A Base RPC endpoint (public `https://mainnet.base.org` works for low volume; Alchemy or similar recommended for production)
 
-### Health Check
+## Getting Started
+
+### 1. Clone and prepare environment
+
 ```bash
-GET /health
+git clone <repo>
+cd aspera-backend
+cp .env.example .env
 ```
 
-### Verify Payment
+### 2. Edit `.env`
+
+```env
+DATABASE_URL=sqlite:./aspera.db
+RPC_URL=https://mainnet.base.org          # or your Alchemy/Base RPC
+RECIPIENT_WALLET=0xYourPersonalWallet     # must be valid 0x address
+BINARY_PATH=./aspera-linux-x64.tar.gz     # path to the file served after payment
+ALLOWED_ORIGIN=https://your-frontend.com  # exact origin for CORS
+PORT=3001
+```
+
+### 3. Build and run
+
 ```bash
-POST /api/payment/verify
-{
-  "tx_hash": "0x...",
-  "wallet_address": "0x...",
-  "chain_id": 1
-}
+cargo build --release
+./target/release/aspera-backend
 ```
 
-### Indexer Webhook
+For development:
+
 ```bash
-POST /api/webhook/indexer
-{
-  "tx_hash": "0x...",
-  "from": "0x...",
-  "to": "0x...",
-  "amount": "49.000000",
-  "block_number": 12345678,
-  "chain_id": 1
-}
+cargo run
 ```
 
-### Get Payment Status
-```bash
-GET /api/payments/{tx_hash}
-```
-
-## How It Works
-
-1. **Indexer** connects to EVM node via WebSocket
-2. Subscribes to USDC `Transfer` events
-3. Parses each transfer (from, to, amount)
-4. Stores in database with status `detected`
-5. Frontend calls `/api/payment/verify` with tx_hash
-6. Backend confirms amount matches expected ($49 USDC)
-7. Payment marked as `verified`
-8. Frontend grants download access
+The server binds to `0.0.0.0:PORT` and logs startup at `info` level.
 
 ## Configuration
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | 3001 | Server port |
-| `DATABASE_URL` | - | PostgreSQL connection |
-| `INDEXER_ENABLED` | false | Enable background indexer |
-| `RPC_URL` | publicnode | WebSocket RPC endpoint |
-| `CHAIN_ID` | 1 | EVM chain ID |
-| `START_BLOCK` | 0 | Block to start indexing |
-| `RECIPIENT_WALLET` | - | Your USDC receiving address |
-| `PAYMENT_AMOUNT_USD` | 49.00 | Expected payment amount |
+All configuration is loaded from the environment at startup. Missing required variables cause a clear error and immediate exit.
 
-## USDC Contract Addresses
+| Variable           | Required | Description                                                                              |
+| ------------------ | -------- | ---------------------------------------------------------------------------------------- |
+| `DATABASE_URL`     | Yes      | SQLite connection string (e.g. `sqlite:./aspera.db` or `sqlite:///var/aspera/aspera.db`) |
+| `RPC_URL`          | Yes      | Base mainnet HTTP RPC endpoint                                                           |
+| `RECIPIENT_WALLET` | Yes      | 0x-prefixed address that will receive USDC payments (validated at startup)               |
+| `BINARY_PATH`      | Yes\*    | Filesystem path to the tarball/binary served by the download endpoint                    |
+| `ALLOWED_ORIGIN`   | Yes      | Exact origin allowed by CORS (e.g. `https://aspera.dev`)                                 |
+| `PORT`             | No       | HTTP port (default: 3001)                                                                |
 
-| Chain | Contract Address |
-|-------|-----------------|
-| Ethereum | `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48` |
-| Polygon | `0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174` |
-| Arbitrum | `0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8` |
-| Base | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` |
+\*If `BINARY_PATH` is missing or the file does not exist at startup, the server logs a warning but continues. Downloads will fail until the file is present.
 
-## Database Schema
+The payment amount is defined centrally in `src/chain.rs` (`EXPECTED_AMOUNT_MICROS` and `EXPECTED_AMOUNT_DISPLAY`). It is returned dynamically in the order creation response.
 
-```sql
-CREATE TABLE payments (
-    id SERIAL PRIMARY KEY,
-    tx_hash VARCHAR(66) UNIQUE NOT NULL,
-    from_address VARCHAR(42) NOT NULL,
-    to_address VARCHAR(42) NOT NULL,
-    amount VARCHAR(32) NOT NULL,
-    block_number BIGINT NOT NULL,
-    timestamp TIMESTAMPTZ NOT NULL,
-    status VARCHAR(16) NOT NULL DEFAULT 'detected',
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
+## API
+
+All responses are JSON. Error responses use the envelope `{ "error": "...", "message": "..." }`.
+
+### Health
+
 ```
+GET /health
+```
+
+### Create Order
+
+```
+POST /api/orders
+Content-Type: application/json
+
+{ "wallet_address": "0x..." }
+```
+
+Returns 201 with:
+
+```json
+{
+  "order_id": "...",
+  "recipient": "0x...",
+  "token_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+  "chain_id": 8453,
+  "amount_micros": 1000000,
+  "amount_display": "1.00",
+  "sign_message": "aspera.dev order ..."
+}
+```
+
+### Submit Transaction + Signature
+
+```
+POST /api/orders/{order_id}/submit-tx
+Content-Type: application/json
+
+{
+  "tx_hash": "0x...",
+  "signature": "0x..."
+}
+```
+
+- Returns 202 while pending.
+- Returns 200 with download token once verified.
+- Returns 422 on on-chain failure (with reason).
+- Returns 409 if the tx_hash was already used.
+
+### Poll Order Status
+
+```
+GET /api/orders/{order_id}
+```
+
+Returns current status and `download_token` (null unless paid).
+
+### Download
+
+```
+GET /api/download?token=...
+```
+
+Streams the binary on success (increments usage count atomically). Returns 410 when expired or attempts exhausted.
 
 ## Development
 
 ```bash
-# Run tests
-cargo test
+# Format
+cargo fmt
 
-# Check formatting
-cargo fmt -- --check
-
-# Run linter
+# Lint
 cargo clippy -- -D warnings
 
-# Build release
-cargo build --release
+# Test
+cargo test
+
+# Run with local database
+DATABASE_URL=sqlite:./dev.db cargo run
 ```
+
+The project uses `tracing` for structured logs. Run with `RUST_LOG=info` (or `debug`) to see state transitions.
+
+## Deployment
+
+The service is designed as a single binary that can be placed behind a reverse proxy (Caddy or nginx) providing TLS termination.
+
+Typical production setup:
+
+- Run behind Caddy with automatic HTTPS.
+- Use a systemd unit (or equivalent) for the binary.
+- Store `aspera.db` on a volume that is regularly backed up (`cp aspera.db aspera.db.bak` is sufficient for SQLite).
+- Set `ALLOWED_ORIGIN` to your exact frontend origin.
+- Provide a reliable Base RPC endpoint (rate-limit aware).
+
+See the `.env.example` for the minimal set of variables required.
+
+## Security Notes
+
+- Payments are verified directly on-chain (receipt status + `Transfer` log) rather than trusting transaction input.
+- Every submission requires a valid wallet signature over a per-order message.
+- Download tokens are one-time-use (capped) and time-bound.
+- CORS is strictly origin-locked in production.
+- No user data beyond the on-chain wallet address and order metadata is stored.
 
 ## License
 
-Private - All rights reserved
+Private. All rights reserved.
