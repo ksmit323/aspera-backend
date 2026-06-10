@@ -1,0 +1,2 @@
+ALTER TABLE orders ADD COLUMN download_completed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN downloaded_at INTEGER;

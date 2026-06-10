@@ -19,12 +19,14 @@ pub const MIN_CONFIRMATIONS: u64 = 2;
 
 /// Expected payment amount in micro-USDC (1.00 USD).
 /// Used for order creation and verification (strict >= check).
-pub const EXPECTED_AMOUNT_MICROS: u64 = 1_000_000;
+pub const EXPECTED_AMOUNT_MICROS: u64 = 50_000_000;
 
 /// Human-readable display string for the expected amount (used only in responses).
-pub const EXPECTED_AMOUNT_DISPLAY: &str = "1.00";
+pub const EXPECTED_AMOUNT_DISPLAY: &str = "50.00";
 
-/// Maximum number of times a download token can be used (3 attempts).
+/// Maximum download *starts* allowed before a successful delivery completes.
+/// Business rule: one successful download per payment. Extra attempts exist only
+/// so buyers can retry when a transfer fails mid-stream (network drop, etc.).
 pub const DOWNLOAD_MAX_ATTEMPTS: i64 = 3;
 
 /// Lifetime of a download token in seconds (24 hours).

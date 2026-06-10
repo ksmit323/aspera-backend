@@ -60,11 +60,56 @@ pub struct Order {
     pub block_number: Option<i64>,
     pub download_token: Option<String>,
     pub download_count: i64,
+    pub download_completed: i64,
+    #[allow(dead_code)]
+    pub downloaded_at: Option<i64>, // audit timestamp; set when stream completes
     pub token_expires_at: Option<i64>,
     #[allow(dead_code)]
     pub created_at: i64, // present in DB rows and FromRow; not currently read by handlers
     pub paid_at: Option<i64>,
     pub failure_reason: Option<String>,
+}
+
+/// Download availability derived from an order row (single source of truth for API + download handler).
+pub(crate) struct DownloadInfo {
+    pub available: bool,
+    pub remaining: i64,
+    pub token: Option<String>,
+}
+
+pub(crate) fn download_info(order: &Order) -> DownloadInfo {
+    let now = chrono::Utc::now().timestamp();
+    let expired = order.token_expires_at.map_or(true, |exp| now > exp);
+    let available = order.status == OrderStatus::Paid
+        && order.download_completed == 0
+        && order.download_count < chain::DOWNLOAD_MAX_ATTEMPTS
+        && !expired;
+    let remaining = if order.download_completed != 0 {
+        0
+    } else {
+        (chain::DOWNLOAD_MAX_ATTEMPTS - order.download_count).max(0)
+    };
+    let token = if available {
+        order.download_token.clone()
+    } else {
+        None
+    };
+    DownloadInfo {
+        available,
+        remaining,
+        token,
+    }
+}
+
+fn order_status_json(order: &Order) -> serde_json::Value {
+    let info = download_info(order);
+    serde_json::json!({
+        "order_id": order.id,
+        "status": order.status,
+        "download_token": info.token,
+        "download_available": info.available,
+        "downloads_remaining": info.remaining,
+    })
 }
 
 /// All possible order statuses in one place (preferred over scattering string literals).
@@ -362,7 +407,9 @@ pub async fn submit_tx(
             HttpResponse::Ok().json(serde_json::json!({
                 "status": OrderStatus::Paid.as_str(),
                 "download_token": download_token,
-                "expires_at": expires_at
+                "expires_at": expires_at,
+                "download_available": true,
+                "downloads_remaining": chain::DOWNLOAD_MAX_ATTEMPTS,
             }))
         }
     }
@@ -476,17 +523,7 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
         }
     }
 
-    let download_token = if order.status == OrderStatus::Paid {
-        order.download_token.clone()
-    } else {
-        None
-    };
-
-    HttpResponse::Ok().json(serde_json::json!({
-        "order_id": order.id,
-        "status": order.status,
-        "download_token": download_token
-    }))
+    HttpResponse::Ok().json(order_status_json(&order))
 }
 
 // ==============================================================================
