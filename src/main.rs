@@ -35,7 +35,7 @@ pub(crate) struct AppState {
     pub(crate) rpc_url: String,
     pub(crate) http_client: reqwest::Client, // single pooled client; read by submit-tx/get_order (orders.rs)
     pub(crate) binary_path: PathBuf,         // from BINARY_PATH env; used only by download handler
-    pub(crate) allowed_origin: String,       // from ALLOWED_ORIGIN env (M8); used for CORS lockdown in server.rs
+    pub(crate) allowed_origin: String, // from ALLOWED_ORIGIN env (M8); used for CORS lockdown in server.rs
 }
 
 /// Application entry point.

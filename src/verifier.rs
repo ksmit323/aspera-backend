@@ -255,8 +255,8 @@ fn topic_to_address(topic: &str) -> Result<Address> {
 
 #[cfg(test)]
 mod tests {
-    use crate::chain;
     use super::*;
+    use crate::chain;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

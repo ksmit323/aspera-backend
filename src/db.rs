@@ -11,7 +11,7 @@ use sqlx::{
 use std::{str::FromStr, time::Duration};
 
 /// Initializes the SQLite connection pool and runs migrations.
-/// 
+///
 /// The URL should be something like "sqlite:./aspera.db" or "sqlite::memory:" for tests.
 /// PRAGMAs are set for good concurrent write performance and to avoid "database is locked" errors.
 pub async fn init_db(url: &str) -> anyhow::Result<SqlitePool> {

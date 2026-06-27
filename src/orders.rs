@@ -214,7 +214,10 @@ pub async fn create_order(
         }));
     }
 
-    info!("order created id={} wallet={} amount={}", id, wallet_address, expected_amount);
+    info!(
+        "order created id={} wallet={} amount={}",
+        id, wallet_address, expected_amount
+    );
 
     let response = CreateOrderResponse {
         order_id: id,
@@ -375,7 +378,10 @@ pub async fn submit_tx(
         }
     };
 
-    info!("verifier result id={} variant={:?}", order.id, verify_result);
+    info!(
+        "verifier result id={} variant={:?}",
+        order.id, verify_result
+    );
 
     match verify_result {
         crate::verifier::VerifyResult::Pending => {
@@ -403,7 +409,10 @@ pub async fn submit_tx(
                     Ok(v) => v,
                     Err(resp) => return resp,
                 };
-            info!("order paid id={} paid_amount={} block_number={}", order.id, paid_amount, block_number);
+            info!(
+                "order paid id={} paid_amount={} block_number={}",
+                order.id, paid_amount, block_number
+            );
             HttpResponse::Ok().json(serde_json::json!({
                 "status": OrderStatus::Paid.as_str(),
                 "download_token": download_token,
