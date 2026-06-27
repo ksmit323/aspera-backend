@@ -213,7 +213,8 @@ Production runs on a single EC2 instance (see the `aspera-infra` repo).
 
 CI uploads only the `aspera-backend` binary. If you release a new desktop app
 build, you must run `./deploy/deploy.sh` or customers get the old tarball.
-See `aspera-infra/DEPLOY.md` for the full guide.
+See `aspera-infra/DEPLOY.md` for the full guide. Terminal cheatsheet:
+`aspera-infra/GITHUB.md` (`gh run list`, `gh run watch`, …).
 
 ### Production checklist
 
