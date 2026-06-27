@@ -79,7 +79,7 @@ pub(crate) struct DownloadInfo {
 
 pub(crate) fn download_info(order: &Order) -> DownloadInfo {
     let now = chrono::Utc::now().timestamp();
-    let expired = order.token_expires_at.map_or(true, |exp| now > exp);
+    let expired = order.token_expires_at.is_none_or(|exp| now > exp);
     let available = order.status == OrderStatus::Paid
         && order.download_completed == 0
         && order.download_count < chain::DOWNLOAD_MAX_ATTEMPTS
@@ -331,7 +331,7 @@ pub async fn submit_tx(
         Err(e) => {
             // UNIQUE(tx_hash) violation catches cross-order replay of a tx (per plan)
             let is_unique = if let sqlx::Error::Database(db_err) = &e {
-                db_err.message().contains("UNIQUE") || db_err.code().map_or(false, |c| c == "2067")
+                db_err.message().contains("UNIQUE") || db_err.code().is_some_and(|c| c == "2067")
             } else {
                 false
             };

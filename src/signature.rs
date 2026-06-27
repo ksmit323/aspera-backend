@@ -11,7 +11,6 @@
 
 use alloy_primitives::{keccak256, Address};
 use anyhow::{bail, Result};
-use hex;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 
 /// Recover the signer address from an EIP-191 personal_sign signature over `message`.

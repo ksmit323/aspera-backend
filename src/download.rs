@@ -148,7 +148,7 @@ pub async fn download(
     if !info.available {
         let message = if order.download_completed != 0 {
             "download already completed"
-        } else if order.token_expires_at.map_or(true, |exp| now > exp) {
+        } else if order.token_expires_at.is_none_or(|exp| now > exp) {
             "token expired"
         } else {
             "download limit reached"

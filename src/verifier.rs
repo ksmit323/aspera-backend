@@ -539,7 +539,7 @@ mod tests {
             TRANSFER_TOPIC,
             &good_payer_topic,
             &good_recipient_topic,
-            "0x0000000000000000000000000000000000000000000000000000000000989680", // 10 USDC
+            "0x0000000000000000000000000000000000000000000000000000000002faf080", // 50 USDC
         );
         let rec = receipt_json("0x1", "0x200", vec![log1, log2]);
         mount_receipt(&server, rec).await;
@@ -557,7 +557,9 @@ mod tests {
         .unwrap();
 
         match res {
-            VerifyResult::Ok { paid_amount, .. } => assert_eq!(paid_amount, 10_000_000),
+            VerifyResult::Ok { paid_amount, .. } => {
+                assert_eq!(paid_amount, chain::EXPECTED_AMOUNT_MICROS as u128)
+            }
             other => panic!("expected Ok, got {:?}", other),
         }
     }
