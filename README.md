@@ -202,17 +202,27 @@ The project uses `tracing` for structured logs. Run with `RUST_LOG=info` (or `de
 
 ## Deployment
 
-The service is designed as a single binary that can be placed behind a reverse proxy (Caddy or nginx) providing TLS termination.
+Production runs on a single EC2 instance (see the `aspera-infra` repo).
 
-Typical production setup:
+### What gets deployed how
 
-- Run behind Caddy with automatic HTTPS.
-- Use a systemd unit (or equivalent) for the binary.
-- Store `aspera.db` on a volume that is regularly backed up (`cp aspera.db aspera.db.bak` is sufficient for SQLite).
+| Change | How |
+|---|---|
+| Backend Rust code | Push to `main` — GitHub Actions deploys automatically |
+| Product tarball (buyers download this) | **Not** deployed by CI — run `aspera-infra/deploy/deploy.sh` |
+
+CI uploads only the `aspera-backend` binary. If you release a new desktop app
+build, you must run `./deploy/deploy.sh` or customers get the old tarball.
+See `aspera-infra/DEPLOY.md` for the full guide.
+
+### Production checklist
+
+- Run behind Caddy with automatic HTTPS (not set up yet).
+- Store `aspera.db` on a volume that is regularly backed up.
 - Set `ALLOWED_ORIGIN` to your exact frontend origin.
-- Provide a reliable Base RPC endpoint (rate-limit aware).
+- Provide a reliable Base RPC endpoint (Alchemy recommended).
 
-See the `.env.example` for the minimal set of variables required.
+See `.env.example` for required environment variables.
 
 ## Security Notes
 

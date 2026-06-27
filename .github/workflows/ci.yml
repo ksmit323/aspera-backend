@@ -44,3 +44,101 @@ jobs:
         
       - name: Run tests
         run: cargo test --release
+
+  # Deploys the Rust binary only — NOT the product tarball (see aspera-infra/DEPLOY.md).
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    env:
+      AWS_REGION: ap-southeast-2
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload binary to S3
+        run: |
+          aws s3 cp target/release/aspera-backend \
+            "s3://${{ vars.AWS_DEPLOY_BUCKET }}/deployments/aspera-backend-${{ github.sha }}"
+
+      - name: Deploy via SSM
+        run: |
+          PRESIGNED_URL=$(aws s3 presign \
+            "s3://${{ vars.AWS_DEPLOY_BUCKET }}/deployments/aspera-backend-${{ github.sha }}" \
+            --expires-in 900)
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "${{ vars.AWS_INSTANCE_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy aspera-backend ${{ github.sha }}" \
+            --parameters "commands=[
+              \"set -euo pipefail\",
+              \"curl -fsSL '$PRESIGNED_URL' -o /opt/aspera/aspera-backend.new\",
+              \"chmod +x /opt/aspera/aspera-backend.new\",
+              \"chown ubuntu:ubuntu /opt/aspera/aspera-backend.new\",
+              \"mv /opt/aspera/aspera-backend.new /opt/aspera/aspera-backend\",
+              \"systemctl restart aspera-backend\",
+              \"sleep 2\",
+              \"curl -fsS http://localhost:3001/health\"
+            ]" \
+            --query 'Command.CommandId' \
+            --output text)
+
+          echo "SSM command: $COMMAND_ID"
+
+          for i in $(seq 1 30); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "${{ vars.AWS_INSTANCE_ID }}" \
+              --query 'Status' \
+              --output text)
+
+            if [ "$STATUS" = "Success" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "${{ vars.AWS_INSTANCE_ID }}" \
+                --query 'StandardOutputContent' \
+                --output text
+              exit 0
+            fi
+
+            if [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ] || [ "$STATUS" = "TimedOut" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "${{ vars.AWS_INSTANCE_ID }}"
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          echo "SSM command timed out waiting for completion"
+          exit 1
