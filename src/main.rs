@@ -35,7 +35,7 @@ pub(crate) struct AppState {
     pub(crate) rpc_url: String,
     pub(crate) http_client: reqwest::Client, // single pooled client; read by submit-tx/get_order (orders.rs)
     pub(crate) binary_path: PathBuf,         // from BINARY_PATH env; used only by download handler
-    pub(crate) allowed_origin: String, // from ALLOWED_ORIGIN env (M8); used for CORS lockdown in server.rs
+    pub(crate) allowed_origins: Vec<String>, // from ALLOWED_ORIGIN_PROD + ALLOWED_ORIGIN_DEV env; used for CORS lockdown in server.rs
 }
 
 /// Application entry point.
@@ -58,7 +58,7 @@ async fn main() -> std::io::Result<()> {
         rpc_url: config.rpc_url,
         http_client: config.http_client,
         binary_path: config.binary_path,
-        allowed_origin: config.allowed_origin,
+        allowed_origins: config.allowed_origins,
     };
 
     info!("Starting Aspera backend on port {}", config.port);

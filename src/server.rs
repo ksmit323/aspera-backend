@@ -24,18 +24,25 @@ async fn health() -> impl Responder {
 /// Starts the actix-web HTTP server and blocks until shutdown.
 ///
 /// The `state` (containing DB pool, RPC client, etc.) is cloned into the request
-/// data for every worker. The server binds to 0.0.0.0 on the given port.
+/// data for every worker. The server binds to 127.0.0.1 on the given port — Caddy
+/// on the same host terminates TLS on 443 and reverse-proxies into this listener;
+/// port 3001 is not exposed to the public internet.
 pub async fn run(state: AppState, port: u16) -> std::io::Result<()> {
-    info!("Server running on port {}", port);
+    info!("Server running on port {} (loopback only; Caddy terminates public TLS)", port);
 
     HttpServer::new(move || {
-        // Lock CORS to ALLOWED_ORIGIN (from env). Restrict to GET/POST + Content-Type only.
-        let origin = state.allowed_origin.clone();
-        let cors = Cors::default()
-            .allowed_origin(&origin)
+        // Lock CORS to the configured origins (ALLOWED_ORIGIN_PROD + ALLOWED_ORIGIN_DEV).
+        // actix-cors 0.7's .allowed_origin() takes a single literal origin per call;
+        // multi-origin support is achieved by calling it once per origin. The
+        // configured list is small (typically 1 prod + 1 dev = 2), so this is fine.
+        let origins = state.allowed_origins.clone();
+        let mut cors = Cors::default()
             .allowed_methods(vec!["GET", "POST"])
             .allowed_headers(vec!["Content-Type"])
             .max_age(3600);
+        for origin in &origins {
+            cors = cors.allowed_origin(origin);
+        }
 
         App::new()
             .wrap(cors)
@@ -46,7 +53,7 @@ pub async fn run(state: AppState, port: u16) -> std::io::Result<()> {
             .service(crate::orders::submit_tx)
             .service(crate::orders::get_order)
     })
-    .bind(("0.0.0.0", port))?
+    .bind(("127.0.0.1", port))?
     .run()
     .await
 }

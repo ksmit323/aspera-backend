@@ -28,7 +28,9 @@ pub struct Config {
     pub rpc_url: String,
     pub http_client: Client,
     pub binary_path: PathBuf,
-    pub allowed_origin: String,
+    /// Allowed CORS origins, parsed from `ALLOWED_ORIGIN_PROD` and `ALLOWED_ORIGIN_DEV`.
+    /// At least one origin must be configured; production deployments set both.
+    pub allowed_origins: Vec<String>,
 }
 
 impl Config {
@@ -90,10 +92,23 @@ impl Config {
             );
         }
 
-        let allowed_origin = env::var("ALLOWED_ORIGIN").unwrap_or_else(|_| {
-            warn!("ALLOWED_ORIGIN not set; defaulting to http://localhost:3000 (dev only; lock in prod via M8)");
-            "http://localhost:3000".to_string()
-        });
+        // Multi-origin CORS. Production deployment sets ALLOWED_ORIGIN_PROD; dev sets
+        // ALLOWED_ORIGIN_DEV. Both default to empty with a warning so missing config is
+        // visible. The actix-cors .allowed_origin() call requires the literal origin
+        // (e.g. "https://asperacoding.com"), not a regex.
+        let mut allowed_origins: Vec<String> = Vec::new();
+        match env::var("ALLOWED_ORIGIN_PROD") {
+            Ok(v) if !v.trim().is_empty() => allowed_origins.push(v),
+            _ => warn!("ALLOWED_ORIGIN_PROD not set; production CORS requests will be rejected"),
+        }
+        match env::var("ALLOWED_ORIGIN_DEV") {
+            Ok(v) if !v.trim().is_empty() => allowed_origins.push(v),
+            _ => warn!("ALLOWED_ORIGIN_DEV not set; localhost dev CORS requests will be rejected"),
+        }
+        if allowed_origins.is_empty() {
+            eprintln!("No CORS origins configured (set ALLOWED_ORIGIN_PROD and/or ALLOWED_ORIGIN_DEV); exiting");
+            std::process::exit(1);
+        }
 
         Self {
             database_url,
@@ -103,7 +118,7 @@ impl Config {
             rpc_url,
             http_client,
             binary_path,
-            allowed_origin,
+            allowed_origins,
         }
     }
 }
