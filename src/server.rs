@@ -28,7 +28,10 @@ async fn health() -> impl Responder {
 /// on the same host terminates TLS on 443 and reverse-proxies into this listener;
 /// port 3001 is not exposed to the public internet.
 pub async fn run(state: AppState, port: u16) -> std::io::Result<()> {
-    info!("Server running on port {} (loopback only; Caddy terminates public TLS)", port);
+    info!(
+        "Server running on port {} (loopback only; Caddy terminates public TLS)",
+        port
+    );
 
     HttpServer::new(move || {
         // Lock CORS to the configured origins (ALLOWED_ORIGIN_PROD + ALLOWED_ORIGIN_DEV).
