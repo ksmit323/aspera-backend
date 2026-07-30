@@ -86,10 +86,10 @@ mod tests {
     use super::*;
 
     // Known-good vector generated with:
-    //   cast wallet sign --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 "aspera.dev order test"
+    //   cast wallet sign --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 "aspera order test"
     // Recovers to Anvil's default account 0xf39Fd6e51aad88F6F4ce6aB8827279cfFFb92266
-    const KNOWN_MESSAGE: &str = "aspera.dev order test";
-    const KNOWN_SIGNATURE: &str = "0x53c251f5d28ca15101718ae72bb142bfce9d01fad76654d202e3dedca6fba4fa1b5e3041d60b2b0fd0d5a1b539438a94d22700ed498979a5a98e5a7dee03855d1b";
+    const KNOWN_MESSAGE: &str = "aspera order test";
+    const KNOWN_SIGNATURE: &str = "0x3287492fa2d5bef793c0a071991d718bf4e05df7bfdb5d55549ab9bd5be246b14d4971a73112056b131f4d2b0de87ddc5eda9729e44c93eb8680a0ce0ba9e0cb1b";
     const KNOWN_SIGNER: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cfFFb92266";
 
     #[test]

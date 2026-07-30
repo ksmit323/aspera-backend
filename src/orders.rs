@@ -190,7 +190,7 @@ pub async fn create_order(
     let id = uuid::Uuid::new_v4().to_string();
     let expected_amount: i64 = chain::EXPECTED_AMOUNT_MICROS as i64;
     let created_at = chrono::Utc::now().timestamp();
-    let sign_message = format!("aspera.dev order {}", id);
+    let sign_message = format!("aspera order {}", id);
 
     let insert_result = sqlx::query(
         r#"
@@ -277,7 +277,7 @@ pub async fn submit_tx(
         }));
     }
 
-    let sign_message = format!("aspera.dev order {}", order.id);
+    let sign_message = format!("aspera order {}", order.id);
     let recovered = match crate::signature::recover_signer(&sign_message, &body.signature) {
         Ok(addr) => addr,
         Err(_) => {
