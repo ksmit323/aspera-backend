@@ -20,22 +20,31 @@ mod verifier;
 
 use alloy_primitives::Address;
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::info;
+
+use crate::chain::Rail;
 
 /// Shared application state passed to all request handlers via `web::Data`.
 ///
 /// Constructed once at startup in `main`. Handlers access the DB pool,
-/// recipient details (for verification), RPC client, and binary path.
+/// recipient details (for verification), per-rail RPC, and binary path.
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) db: SqlitePool,
     pub(crate) recipient: String,
     pub(crate) recipient_address: Address, // pre-parsed at startup; read by submit-tx/get_order handlers (orders.rs)
-    pub(crate) rpc_url: String,
+    pub(crate) rails: HashMap<u64, Rail>,
     pub(crate) http_client: reqwest::Client, // single pooled client; read by submit-tx/get_order (orders.rs)
     pub(crate) binary_path: PathBuf,         // from BINARY_PATH env; used only by download handler
     pub(crate) allowed_origins: Vec<String>, // from ALLOWED_ORIGIN_PROD + ALLOWED_ORIGIN_DEV env; used for CORS lockdown in server.rs
+}
+
+impl AppState {
+    pub(crate) fn rail(&self, chain_id: u64) -> Option<&Rail> {
+        self.rails.get(&chain_id)
+    }
 }
 
 /// Application entry point.
@@ -55,7 +64,7 @@ async fn main() -> std::io::Result<()> {
         db,
         recipient: config.recipient,
         recipient_address: config.recipient_address,
-        rpc_url: config.rpc_url,
+        rails: config.rails,
         http_client: config.http_client,
         binary_path: config.binary_path,
         allowed_origins: config.allowed_origins,

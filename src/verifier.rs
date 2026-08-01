@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail, Result};
 use ethabi::{decode, ParamType};
 use serde::Deserialize;
 
-use crate::chain::{MIN_CONFIRMATIONS, TRANSFER_TOPIC, USDC_BASE};
+use crate::chain::TRANSFER_TOPIC;
 
 /// Result of an on-chain verification attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,22 +34,28 @@ pub enum VerifyResult {
     },
 }
 
-/// Verify a USDC Transfer tx on Base by talking directly to RPC (no indexer).
+/// Verify a USDC Transfer tx on the given rail by talking directly to RPC (no indexer).
 ///
 /// Exactly two RPC calls:
 /// 1. eth_getTransactionReceipt
 /// 2. eth_blockNumber (only after receipt present and status==0x1)
 ///
-/// Log decoding (not tx input) so it works for aggregators, Safe, 4337 etc.
-/// Picks the *first* log that is a Transfer to the expected_recipient from USDC
-/// with the TRANSFER_TOPIC. Then checks payer and amount on that log.
+/// `usdc_contract` is the official USDC address for that rail; `min_confirmations`
+/// is rail-specific (e.g. higher on Ethereum L1 than L2s).
 pub async fn verify_tx(
     client: &reqwest::Client,
     rpc_url: &str,
     tx_hash: &str,
     expected_recipient: Address,
     expected_payer: Address,
-    expected_amount_micros: u128,
+    // Token raw amount (not product micro-USD). Callers convert via chain::token_amount_raw.
+    expected_token_raw: u128,
+    usdc_contract: &str,
+    min_confirmations: u64,
+    // Expected EVM chain id; when check_chain_id and the RPC answers eth_chainId, mismatch is Failed.
+    expected_chain_id: u64,
+    // true on submit (extra eth_chainId RPC); false on poll hot path.
+    check_chain_id: bool,
 ) -> Result<VerifyResult> {
     // Normalize hash for RPC (many nodes accept without 0x but we keep it).
     let tx_hash = if tx_hash.starts_with("0x") || tx_hash.starts_with("0X") {
@@ -57,6 +63,23 @@ pub async fn verify_tx(
     } else {
         format!("0x{}", tx_hash)
     };
+
+    // Bind RPC to the order rail on submit only (poll skips to keep the hot path at 2 RPCs).
+    if check_chain_id {
+        match rpc_call::<String>(client, rpc_url, "eth_chainId", serde_json::json!([])).await {
+            Ok(Some(chain_hex)) => {
+                if let Ok(rpc_chain) = hex_to_u64(&chain_hex) {
+                    if rpc_chain != expected_chain_id {
+                        return Ok(VerifyResult::Failed(format!(
+                            "rpc chain_id {} does not match order chain {}",
+                            rpc_chain, expected_chain_id
+                        )));
+                    }
+                }
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
 
     // 1. Fetch receipt (the source of truth for logs, status, block).
     let receipt: Option<TxReceipt> = rpc_call(
@@ -92,15 +115,17 @@ pub async fn verify_tx(
     };
 
     let confirmations = head.saturating_sub(tx_block);
-    if confirmations < MIN_CONFIRMATIONS {
+    if confirmations < min_confirmations {
         return Ok(VerifyResult::Pending);
     }
+
+    let usdc_lc = usdc_contract.to_lowercase();
 
     // Now scan logs for the first matching USDC Transfer *to the recipient*.
     // (We intentionally do not require from here yet — that is the post-filter check.)
     let mut matched: Option<&LogEntry> = None;
     for log in &receipt.logs {
-        if log.address.to_lowercase() != USDC_BASE.to_lowercase() {
+        if log.address.to_lowercase() != usdc_lc {
             continue;
         }
         if log.topics.len() != 3 {
@@ -152,10 +177,10 @@ pub async fn verify_tx(
         .try_into()
         .map_err(|_| anyhow!("value exceeds u128"))?;
 
-    if paid_amount < expected_amount_micros {
+    if paid_amount < expected_token_raw {
         return Ok(VerifyResult::Failed(format!(
             "insufficient amount: paid {}, expected {}",
-            paid_amount, expected_amount_micros
+            paid_amount, expected_token_raw
         )));
     }
 
@@ -256,7 +281,7 @@ fn topic_to_address(topic: &str) -> Result<Address> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chain;
+    use crate::chain::{self, MIN_CONFIRMATIONS, USDC_BASE};
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -333,7 +358,8 @@ mod tests {
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
             chain::EXPECTED_AMOUNT_MICROS as u128,
-        )
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
         .await
         .unwrap();
 
@@ -354,7 +380,8 @@ mod tests {
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
             1,
-        )
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
         .await
         .unwrap();
 
@@ -376,7 +403,8 @@ mod tests {
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
             1,
-        )
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
         .await
         .unwrap();
 
@@ -406,7 +434,8 @@ mod tests {
             addr("0x0000000000000000000000000000000000000001"), // our expected recipient
             addr("0x000000000000000000000000000000000000000a"),
             chain::EXPECTED_AMOUNT_MICROS as u128,
-        )
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
         .await
         .unwrap();
 
@@ -440,7 +469,8 @@ mod tests {
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"), // expected payer != log from
             chain::EXPECTED_AMOUNT_MICROS as u128,
-        )
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
         .await
         .unwrap();
 
@@ -471,7 +501,8 @@ mod tests {
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
             chain::EXPECTED_AMOUNT_MICROS as u128 * 2,
-        )
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
         .await
         .unwrap();
 
@@ -502,7 +533,8 @@ mod tests {
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
             chain::EXPECTED_AMOUNT_MICROS as u128,
-        )
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
         .await
         .unwrap();
 
@@ -552,7 +584,8 @@ mod tests {
             addr("0x0000000000000000000000000000000000000001"),
             addr("0x0000000000000000000000000000000000000002"),
             chain::EXPECTED_AMOUNT_MICROS as u128,
-        )
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
         .await
         .unwrap();
 
@@ -592,7 +625,9 @@ mod tests {
 
         let client = reqwest::Client::new();
 
-        let res = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, expected_ok)
+        let res = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, expected_ok,
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
             .await
             .expect("RPC call should succeed");
         assert!(
@@ -601,7 +636,9 @@ mod tests {
         );
 
         // Insufficient path: asking for more than was transferred must produce the specific failure.
-        let res2 = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, u128::MAX)
+        let res2 = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, u128::MAX,
+            USDC_BASE,
+            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
             .await
             .expect("RPC call should succeed");
         assert!(

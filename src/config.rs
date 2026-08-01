@@ -1,47 +1,32 @@
 //! Application configuration loaded from the environment.
-//!
-//! All required variables are validated at startup (with clear error messages and
-//! process exit on fatal misconfiguration). This centralizes what used to be
-//! scattered logic in main.rs.
 
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use alloy_primitives::Address;
 use reqwest::Client;
-use tracing::warn;
+use tracing::{info, warn};
 
+use crate::chain::{self, Rail, RailDef, RAIL_DEFS};
 use crate::orders;
 
 /// Configuration loaded from environment at startup.
-///
-/// Centralizes parsing of all environment variables, construction of the shared
-/// `reqwest::Client` (with timeout), address parsing, and `PathBuf` handling for
-/// the downloadable binary.
 #[derive(Clone)]
 pub struct Config {
     pub database_url: String,
     pub port: u16,
     pub recipient: String,
     pub recipient_address: Address,
-    pub rpc_url: String,
+    /// Enabled rails keyed by chain_id (must include Base when multi-rail is on).
+    pub rails: HashMap<u64, Rail>,
     pub http_client: Client,
     pub binary_path: PathBuf,
-    /// Allowed CORS origins, parsed from `ALLOWED_ORIGIN_PROD` and `ALLOWED_ORIGIN_DEV`.
-    /// At least one origin must be configured; production deployments set both.
     pub allowed_origins: Vec<String>,
 }
 
 impl Config {
-    /// Loads and validates configuration from the process environment.
-    ///
-    /// - `DATABASE_URL`, `RPC_URL`, `RECIPIENT_WALLET`, `BINARY_PATH` are effectively required.
-    /// - `RECIPIENT_WALLET` must pass `orders::validate_wallet_address`.
-    /// - Fatal problems cause `eprintln!` + `std::process::exit(1)` (classic for bootstrap).
-    /// - Non-fatal problems (missing optional `BINARY_PATH` or file not present) only warn.
-    ///
-    /// The returned `http_client` has a 10s timeout to avoid pinning actix workers.
     pub fn from_env() -> Self {
         let port = env::var("PORT")
             .ok()
@@ -59,21 +44,29 @@ impl Config {
             }
         };
 
-        // Pre-parse once. The string form is still needed for JSON responses and logs.
         let recipient_address: Address = recipient
             .parse()
             .expect("RECIPIENT_WALLET was validated as a well-formed address at startup");
 
-        let rpc_url = match env::var("RPC_URL") {
-            Ok(u) if !u.trim().is_empty() => u,
-            _ => {
-                eprintln!("RPC_URL env var is required (Base mainnet RPC, e.g. https://mainnet.base.org or Alchemy)");
-                std::process::exit(1);
-            }
-        };
+        let rails = load_rails();
+        if rails.is_empty() {
+            eprintln!(
+                "No payment rails configured. Set RPC_URL (Base) or RPC_URL_BASE, and optionally RPC_URL_ETHEREUM / RPC_URL_ARBITRUM / RPC_URL_BNB (+ USDC_BNB for BNB)."
+            );
+            std::process::exit(1);
+        }
+        if !rails.contains_key(&chain::CHAIN_ID) {
+            eprintln!("Base rail (chain 8453) is required. Set RPC_URL or RPC_URL_BASE.");
+            std::process::exit(1);
+        }
 
-        // One Client for the process (holds connection pool, DNS, etc.). Clone is cheap and shares it.
-        // Timeout prevents a slow/hung RPC from pinning an actix worker indefinitely.
+        for r in rails.values() {
+            info!(
+                "payment rail enabled chain_id={} name={} usdc={} decimals={} min_conf={}",
+                r.chain_id, r.name, r.usdc, r.decimals, r.min_confirmations
+            );
+        }
+
         let http_client = Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -92,18 +85,16 @@ impl Config {
             );
         }
 
-        // Multi-origin CORS. Production deployment sets ALLOWED_ORIGIN_PROD; dev sets
-        // ALLOWED_ORIGIN_DEV. Both default to empty with a warning so missing config is
-        // visible. The actix-cors .allowed_origin() call requires the literal origin
-        // (e.g. "https://asperacoding.com"), not a regex.
         let mut allowed_origins: Vec<String> = Vec::new();
-        match env::var("ALLOWED_ORIGIN_PROD") {
-            Ok(v) if !v.trim().is_empty() => allowed_origins.push(v),
-            _ => warn!("ALLOWED_ORIGIN_PROD not set; production CORS requests will be rejected"),
+        if let Some(v) = env_nonempty("ALLOWED_ORIGIN_PROD") {
+            allowed_origins.push(v);
+        } else {
+            warn!("ALLOWED_ORIGIN_PROD not set; production CORS requests will be rejected");
         }
-        match env::var("ALLOWED_ORIGIN_DEV") {
-            Ok(v) if !v.trim().is_empty() => allowed_origins.push(v),
-            _ => warn!("ALLOWED_ORIGIN_DEV not set; localhost dev CORS requests will be rejected"),
+        if let Some(v) = env_nonempty("ALLOWED_ORIGIN_DEV") {
+            allowed_origins.push(v);
+        } else {
+            warn!("ALLOWED_ORIGIN_DEV not set; localhost dev CORS requests will be rejected");
         }
         if allowed_origins.is_empty() {
             eprintln!("No CORS origins configured (set ALLOWED_ORIGIN_PROD and/or ALLOWED_ORIGIN_DEV); exiting");
@@ -115,10 +106,93 @@ impl Config {
             port,
             recipient,
             recipient_address,
-            rpc_url,
+            rails,
             http_client,
             binary_path,
             allowed_origins,
         }
     }
+
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    env::var(key).ok().and_then(|v| {
+        let t = v.trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    })
+}
+
+fn resolve_rpc(def: &RailDef) -> Option<String> {
+    if let Some(u) = env_nonempty(def.rpc_env) {
+        return Some(u);
+    }
+    // Legacy single-RPC env enables Base only.
+    if def.chain_id == chain::CHAIN_ID {
+        return env_nonempty("RPC_URL");
+    }
+    None
+}
+
+fn resolve_usdc(def: &RailDef) -> Option<String> {
+    if let Some(key) = def.usdc_env {
+        if let Some(u) = env_nonempty(key) {
+            return Some(u.to_lowercase());
+        }
+    }
+    if def.usdc.is_empty() {
+        None
+    } else {
+        Some(def.usdc.to_lowercase())
+    }
+}
+
+fn load_rails() -> HashMap<u64, Rail> {
+    let mut map = HashMap::new();
+    for def in RAIL_DEFS {
+        // Optional explicit disable: ENABLE_RAIL_BASE=0 etc.
+        let enable_key = format!("ENABLE_RAIL_{}", def.name.to_uppercase().replace(' ', "_"));
+        if let Ok(v) = env::var(&enable_key) {
+            if matches!(
+                v.trim().to_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ) {
+                continue;
+            }
+        }
+
+        let Some(rpc_url) = resolve_rpc(def) else {
+            continue;
+        };
+        let Some(usdc) = resolve_usdc(def) else {
+            warn!(
+                "rail {} (chain {}) has no USDC address; skipping",
+                def.name, def.chain_id
+            );
+            continue;
+        };
+        if !orders::validate_wallet_address(&usdc) {
+            eprintln!(
+                "Invalid USDC address for rail {} ({}): {}",
+                def.name, def.chain_id, usdc
+            );
+            std::process::exit(1);
+        }
+
+        map.insert(
+            def.chain_id,
+            Rail {
+                chain_id: def.chain_id,
+                name: def.name.to_string(),
+                usdc,
+                decimals: def.decimals,
+                min_confirmations: def.min_confirmations,
+                rpc_url,
+            },
+        );
+    }
+    map
 }

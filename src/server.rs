@@ -55,6 +55,7 @@ pub async fn run(state: AppState, port: u16) -> std::io::Result<()> {
             .app_data(web::Data::new(state.clone()))
             .service(health)
             .service(crate::download::download)
+            .service(crate::orders::list_rails)
             .service(crate::orders::create_order)
             .service(crate::orders::submit_tx)
             .service(crate::orders::get_order)
