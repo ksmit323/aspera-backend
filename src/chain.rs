@@ -52,8 +52,9 @@ pub const RAIL_DEFS: &[RailDef] = &[
         name: "Ethereum",
         usdc: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
         decimals: 6,
-        // ~75–90s typical; 12 was ~2.5–3 min and felt “stuck” in checkout.
-        min_confirmations: 6,
+        // Match L2 rails: $50 digital good prioritizes checkout speed over deep L1 finality.
+        // (Deep reorgs past 2 blocks are rare; underpay/wrong-tx still fail the log checks.)
+        min_confirmations: 2,
         rpc_env: "RPC_URL_ETHEREUM",
         usdc_env: Some("USDC_ETHEREUM"),
     },
