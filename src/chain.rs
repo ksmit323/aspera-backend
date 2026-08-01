@@ -128,7 +128,11 @@ impl Rail {
 
 /// Base rail defaults (derived from `RAIL_DEFS[0]` — keep Base first in that table).
 pub const CHAIN_ID: u64 = RAIL_DEFS[0].chain_id;
+/// Used by verifier unit tests (and as the default Base USDC identity).
+#[allow(dead_code)]
 pub const USDC_BASE: &str = RAIL_DEFS[0].usdc;
+/// Used by verifier unit tests.
+#[allow(dead_code)]
 pub const MIN_CONFIRMATIONS: u64 = RAIL_DEFS[0].min_confirmations;
 
 #[cfg(test)]

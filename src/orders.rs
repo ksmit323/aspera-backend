@@ -33,8 +33,7 @@ async fn verify_order_on_rail(
         .token_contract
         .as_deref()
         .unwrap_or(rail.usdc.as_str());
-    let expected_token_raw =
-        chain::token_amount_raw(order.expected_amount as u64, rail.decimals);
+    let expected_token_raw = chain::token_amount_raw(order.expected_amount as u64, rail.decimals);
     crate::verifier::verify_tx(
         client,
         &rail.rpc_url,

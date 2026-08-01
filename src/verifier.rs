@@ -36,12 +36,11 @@ pub enum VerifyResult {
 
 /// Verify a USDC Transfer tx on the given rail by talking directly to RPC (no indexer).
 ///
-/// Exactly two RPC calls:
-/// 1. eth_getTransactionReceipt
-/// 2. eth_blockNumber (only after receipt present and status==0x1)
+/// Core path: eth_getTransactionReceipt + eth_blockNumber. Submit may also call eth_chainId.
 ///
-/// `usdc_contract` is the official USDC address for that rail; `min_confirmations`
-/// is rail-specific (e.g. higher on Ethereum L1 than L2s).
+/// Parameter count is intentional: one pure function with explicit rail-bound inputs
+/// (avoids a request struct that only has one call site pattern outside tests).
+#[allow(clippy::too_many_arguments)]
 pub async fn verify_tx(
     client: &reqwest::Client,
     rpc_url: &str,
@@ -66,18 +65,17 @@ pub async fn verify_tx(
 
     // Bind RPC to the order rail on submit only (poll skips to keep the hot path at 2 RPCs).
     if check_chain_id {
-        match rpc_call::<String>(client, rpc_url, "eth_chainId", serde_json::json!([])).await {
-            Ok(Some(chain_hex)) => {
-                if let Ok(rpc_chain) = hex_to_u64(&chain_hex) {
-                    if rpc_chain != expected_chain_id {
-                        return Ok(VerifyResult::Failed(format!(
-                            "rpc chain_id {} does not match order chain {}",
-                            rpc_chain, expected_chain_id
-                        )));
-                    }
+        if let Ok(Some(chain_hex)) =
+            rpc_call::<String>(client, rpc_url, "eth_chainId", serde_json::json!([])).await
+        {
+            if let Ok(rpc_chain) = hex_to_u64(&chain_hex) {
+                if rpc_chain != expected_chain_id {
+                    return Ok(VerifyResult::Failed(format!(
+                        "rpc chain_id {} does not match order chain {}",
+                        rpc_chain, expected_chain_id
+                    )));
                 }
             }
-            Ok(None) | Err(_) => {}
         }
     }
 
@@ -359,7 +357,10 @@ mod tests {
             addr("0x0000000000000000000000000000000000000002"),
             chain::EXPECTED_AMOUNT_MICROS as u128,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
         .await
         .unwrap();
 
@@ -381,7 +382,10 @@ mod tests {
             addr("0x0000000000000000000000000000000000000002"),
             1,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
         .await
         .unwrap();
 
@@ -404,7 +408,10 @@ mod tests {
             addr("0x0000000000000000000000000000000000000002"),
             1,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
         .await
         .unwrap();
 
@@ -435,7 +442,10 @@ mod tests {
             addr("0x000000000000000000000000000000000000000a"),
             chain::EXPECTED_AMOUNT_MICROS as u128,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
         .await
         .unwrap();
 
@@ -470,7 +480,10 @@ mod tests {
             addr("0x0000000000000000000000000000000000000002"), // expected payer != log from
             chain::EXPECTED_AMOUNT_MICROS as u128,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
         .await
         .unwrap();
 
@@ -502,7 +515,10 @@ mod tests {
             addr("0x0000000000000000000000000000000000000002"),
             chain::EXPECTED_AMOUNT_MICROS as u128 * 2,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
         .await
         .unwrap();
 
@@ -534,7 +550,10 @@ mod tests {
             addr("0x0000000000000000000000000000000000000002"),
             chain::EXPECTED_AMOUNT_MICROS as u128,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
         .await
         .unwrap();
 
@@ -585,7 +604,10 @@ mod tests {
             addr("0x0000000000000000000000000000000000000002"),
             chain::EXPECTED_AMOUNT_MICROS as u128,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
         .await
         .unwrap();
 
@@ -625,22 +647,40 @@ mod tests {
 
         let client = reqwest::Client::new();
 
-        let res = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, expected_ok,
+        let res = verify_tx(
+            &client,
+            &rpc_url,
+            tx_hash,
+            recipient,
+            payer,
+            expected_ok,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
-            .await
-            .expect("RPC call should succeed");
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
+        .await
+        .expect("RPC call should succeed");
         assert!(
             matches!(res, VerifyResult::Ok { .. }),
             "real tx with sufficient amount must verify as Ok"
         );
 
         // Insufficient path: asking for more than was transferred must produce the specific failure.
-        let res2 = verify_tx(&client, &rpc_url, tx_hash, recipient, payer, u128::MAX,
+        let res2 = verify_tx(
+            &client,
+            &rpc_url,
+            tx_hash,
+            recipient,
+            payer,
+            u128::MAX,
             USDC_BASE,
-            MIN_CONFIRMATIONS, chain::CHAIN_ID, false)
-            .await
-            .expect("RPC call should succeed");
+            MIN_CONFIRMATIONS,
+            chain::CHAIN_ID,
+            false,
+        )
+        .await
+        .expect("RPC call should succeed");
         assert!(
             matches!(res2, VerifyResult::Failed(m) if m.contains("insufficient")),
             "asking for u128::MAX must fail with insufficient amount"
