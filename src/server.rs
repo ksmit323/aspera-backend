@@ -39,9 +39,12 @@ pub async fn run(state: AppState, port: u16) -> std::io::Result<()> {
         // multi-origin support is achieved by calling it once per origin. The
         // configured list is small (typically 1 prod + 1 dev = 2), so this is fine.
         let origins = state.allowed_origins.clone();
+        // Expose length + disposition so the browser JS can show download progress
+        // and pick the filename (these are not CORS-safelisted response headers).
         let mut cors = Cors::default()
             .allowed_methods(vec!["GET", "POST"])
             .allowed_headers(vec!["Content-Type"])
+            .expose_headers(vec!["Content-Length", "Content-Disposition"])
             .max_age(3600);
         for origin in &origins {
             cors = cors.allowed_origin(origin);

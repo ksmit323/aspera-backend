@@ -183,6 +183,23 @@ pub async fn download(
         }
     };
 
+    // Advertise exact size so the browser can show determinate download progress.
+    // Open-before-claim still holds: metadata failure does not consume an attempt.
+    let content_length = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(e) => {
+            error!(
+                "failed to read metadata for BINARY_PATH {}: {}",
+                state.binary_path.display(),
+                e
+            );
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "failed to serve file"
+            }));
+        }
+    };
+
     let update = sqlx::query(
         "UPDATE orders SET download_count = download_count + 1 \
          WHERE id = ? AND download_completed = 0 AND download_count < ? AND token_expires_at > ?",
@@ -230,6 +247,7 @@ pub async fn download(
     HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .insert_header((header::PRAGMA, HeaderValue::from_static("no-cache")))
+        .insert_header((header::CONTENT_LENGTH, content_length))
         .insert_header(disposition)
         .streaming(stream)
 }
