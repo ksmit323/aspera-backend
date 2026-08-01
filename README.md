@@ -80,7 +80,8 @@ DATABASE_URL=sqlite:./aspera.db
 RPC_URL=https://mainnet.base.org          # or your Alchemy/Base RPC
 RECIPIENT_WALLET=0xYourPersonalWallet     # must be valid 0x address
 BINARY_PATH=./aspera-linux-x64.tar.gz     # path to the file served after payment
-ALLOWED_ORIGIN=https://your-frontend.com  # exact origin for CORS
+ALLOWED_ORIGIN_DEV=http://localhost:3000  # local Next.js (at least one CORS origin required)
+# ALLOWED_ORIGIN_PROD=https://asperacoding.com
 PORT=3001
 ```
 
@@ -109,10 +110,13 @@ All configuration is loaded from the environment at startup. Missing required va
 | `RPC_URL`          | Yes      | Base mainnet HTTP RPC endpoint                                                           |
 | `RECIPIENT_WALLET` | Yes      | 0x-prefixed address that will receive USDC payments (validated at startup)               |
 | `BINARY_PATH`      | Yes\*    | Filesystem path to the tarball/binary served by the download endpoint                    |
-| `ALLOWED_ORIGIN`   | Yes      | Exact origin allowed by CORS (e.g. `https://aspera.dev`)                                 |
+| `ALLOWED_ORIGIN_DEV`  | One of\* | Local frontend origin for CORS (e.g. `http://localhost:3000`)                         |
+| `ALLOWED_ORIGIN_PROD` | One of\* | Production frontend origin for CORS (e.g. `https://asperacoding.com`)                 |
 | `PORT`             | No       | HTTP port (default: 3001)                                                                |
 
 \*If `BINARY_PATH` is missing or the file does not exist at startup, the server logs a warning but continues. Downloads will fail until the file is present.
+
+\*At least one of `ALLOWED_ORIGIN_DEV` / `ALLOWED_ORIGIN_PROD` must be set or the process exits.
 
 The payment amount is defined centrally in `src/chain.rs` (`EXPECTED_AMOUNT_MICROS` and `EXPECTED_AMOUNT_DISPLAY`). It is returned dynamically in the order creation response.
 
@@ -220,7 +224,7 @@ See `aspera-infra/DEPLOY.md` for the full guide. Terminal cheatsheet:
 
 - Run behind Caddy with automatic HTTPS (not set up yet).
 - Store `aspera.db` on a volume that is regularly backed up.
-- Set `ALLOWED_ORIGIN` to your exact frontend origin.
+- Set `ALLOWED_ORIGIN_PROD` (and optionally `ALLOWED_ORIGIN_DEV`) to exact frontend origins.
 - Provide a reliable Base RPC endpoint (Alchemy recommended).
 
 See `.env.example` for required environment variables.
