@@ -171,14 +171,36 @@ pub(crate) fn download_info(order: &Order) -> DownloadInfo {
 }
 
 fn order_status_json(order: &Order) -> serde_json::Value {
+    order_status_json_with_progress(order, None)
+}
+
+/// Optional confirmation progress while status is still `submitted` (poll path).
+fn order_status_json_with_progress(
+    order: &Order,
+    progress: Option<(Option<u64>, u64)>,
+) -> serde_json::Value {
     let info = download_info(order);
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "order_id": order.id,
         "status": order.status,
         "download_token": info.token,
         "download_available": info.available,
         "downloads_remaining": info.remaining,
-    })
+        "chain_id": order.chain_id,
+    });
+    if let Some((confirmations, required)) = progress {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(
+                "confirmations".into(),
+                match confirmations {
+                    Some(c) => serde_json::json!(c),
+                    None => serde_json::Value::Null,
+                },
+            );
+            obj.insert("confirmations_required".into(), serde_json::json!(required));
+        }
+    }
+    v
 }
 
 /// All possible order statuses in one place (preferred over scattering string literals).
@@ -474,11 +496,17 @@ pub async fn submit_tx(
     );
 
     match verify_result {
-        crate::verifier::VerifyResult::Pending => {
+        crate::verifier::VerifyResult::Pending {
+            confirmations,
+            required,
+        } => {
             // 5. Still pending -> 202, stay submitted for polling
             HttpResponse::Accepted().json(serde_json::json!({
                 "status": OrderStatus::Submitted.as_str(),
-                "message": "tx not yet mined"
+                "message": "tx not yet confirmed",
+                "confirmations": confirmations,
+                "confirmations_required": required,
+                "chain_id": order.chain_id,
             }))
         }
         crate::verifier::VerifyResult::Failed(reason) => {
@@ -573,6 +601,7 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
             return HttpResponse::Ok().json(order_status_json(&order));
         };
 
+        let mut progress: Option<(Option<u64>, u64)> = None;
         match verify_order_on_rail(
             &client,
             rail,
@@ -585,7 +614,12 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
         .await
         {
             Ok(v) => match v {
-                VerifyResult::Pending => {}
+                VerifyResult::Pending {
+                    confirmations,
+                    required,
+                } => {
+                    progress = Some((confirmations, required));
+                }
                 VerifyResult::Failed(reason) => {
                     // Business failure only (reverted, underpay, wrong payer, etc.).
                     if let Err(resp) =
@@ -617,6 +651,10 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                     order.download_token = Some(download_token);
                     order.token_expires_at = Some(expires_at);
                     order.paid_at = Some(chrono::Utc::now().timestamp());
+                    info!(
+                        "order paid (poll) id={} paid_token_raw={} paid_micros={} block_number={}",
+                        order.id, paid_amount, paid_audit, block_number
+                    );
                 }
             },
             Err(e) => {
@@ -628,6 +666,8 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                 );
             }
         }
+
+        return HttpResponse::Ok().json(order_status_json_with_progress(&order, progress));
     }
 
     HttpResponse::Ok().json(order_status_json(&order))

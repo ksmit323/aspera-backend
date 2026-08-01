@@ -23,8 +23,14 @@ use crate::chain::TRANSFER_TOPIC;
 /// Result of an on-chain verification attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyResult {
-    /// Receipt not yet available or confirmations < MIN_CONFIRMATIONS.
-    Pending,
+    /// Receipt not yet available, or confirmations still below the rail threshold.
+    ///
+    /// `confirmations` is `None` when the receipt is missing / unmined; otherwise the
+    /// current depth (`head - tx_block`). Frontend uses this for progress copy.
+    Pending {
+        confirmations: Option<u64>,
+        required: u64,
+    },
     /// Terminal failure with human reason (stored in DB as failure_reason in M5+).
     Failed(String),
     /// Success: the transfer meets all criteria.
@@ -90,7 +96,12 @@ pub async fn verify_tx(
 
     let receipt = match receipt {
         Some(r) => r,
-        None => return Ok(VerifyResult::Pending), // not mined yet
+        None => {
+            return Ok(VerifyResult::Pending {
+                confirmations: None,
+                required: min_confirmations,
+            });
+        }
     };
 
     // Status must be success.
@@ -101,7 +112,12 @@ pub async fn verify_tx(
 
     let tx_block = match &receipt.block_number {
         Some(bn) => hex_to_u64(bn)?,
-        None => return Ok(VerifyResult::Pending),
+        None => {
+            return Ok(VerifyResult::Pending {
+                confirmations: None,
+                required: min_confirmations,
+            });
+        }
     };
 
     // 2. Fetch head for confirmations.
@@ -109,12 +125,20 @@ pub async fn verify_tx(
         rpc_call(client, rpc_url, "eth_blockNumber", serde_json::json!([])).await?;
     let head = match head_hex {
         Some(h) => hex_to_u64(&h)?,
-        None => return Ok(VerifyResult::Pending),
+        None => {
+            return Ok(VerifyResult::Pending {
+                confirmations: None,
+                required: min_confirmations,
+            });
+        }
     };
 
     let confirmations = head.saturating_sub(tx_block);
     if confirmations < min_confirmations {
-        return Ok(VerifyResult::Pending);
+        return Ok(VerifyResult::Pending {
+            confirmations: Some(confirmations),
+            required: min_confirmations,
+        });
     }
 
     let usdc_lc = usdc_contract.to_lowercase();
@@ -364,7 +388,13 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(res, VerifyResult::Pending);
+        assert_eq!(
+            res,
+            VerifyResult::Pending {
+                confirmations: None,
+                required: MIN_CONFIRMATIONS,
+            }
+        );
     }
 
     #[tokio::test]
@@ -415,7 +445,13 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(res, VerifyResult::Pending);
+        assert_eq!(
+            res,
+            VerifyResult::Pending {
+                confirmations: Some(1),
+                required: MIN_CONFIRMATIONS,
+            }
+        );
     }
 
     #[tokio::test]
