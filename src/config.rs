@@ -112,7 +112,6 @@ impl Config {
             allowed_origins,
         }
     }
-
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
