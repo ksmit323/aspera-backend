@@ -30,31 +30,39 @@ use crate::AppState;
 #[derive(Deserialize)]
 struct DownloadQuery {
     token: String,
-    /// `linux` (default) or `windows` — separate product files on the server.
-    #[serde(default = "default_platform")]
-    platform: String,
-}
-
-fn default_platform() -> String {
-    "linux".to_string()
+    /// `linux` | `windows` — bound to order.platform; omitted falls back to order's platform (KTD4).
+    /// Explicit invalid → 400; `windows` when not configured → 503 (vs 500 if file missing on disk).
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 fn resolve_product_path(
     state: &AppState,
     platform: &str,
 ) -> Result<std::path::PathBuf, HttpResponse> {
-    match platform.trim().to_ascii_lowercase().as_str() {
-        "linux" | "lin" | "" => Ok(state.binary_path_linux.clone()),
-        "windows" | "win" => match &state.binary_path_windows {
+    // Canonical normalization lives in orders::normalize_platform; keep resolve narrow for file lookup.
+    // This match mirrors orders::normalize_platform but returns the path or the correct error.
+    let normalized = crate::orders::normalize_platform(platform).ok_or_else(|| {
+        HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "invalid_platform",
+            "message": format!("unknown platform '{platform}'; use linux or windows")
+        }))
+    })?;
+    match normalized.as_str() {
+        "linux" => Ok(state.binary_path_linux.clone()),
+        "windows" => match &state.binary_path_windows {
             Some(p) => Ok(p.clone()),
             None => Err(HttpResponse::ServiceUnavailable().json(serde_json::json!({
                 "error": "platform_unavailable",
                 "message": "Windows build is not configured on this server"
             }))),
         },
-        other => Err(HttpResponse::BadRequest().json(serde_json::json!({
+        // Defensive: normalize_platform only returns "linux" | "windows", so this is unreachable
+        // in current code. Kept as 400 for forward-compat if a new platform is added without
+        // updating this match — avoids panic in production.
+        _ => Err(HttpResponse::BadRequest().json(serde_json::json!({
             "error": "invalid_platform",
-            "message": format!("unknown platform '{other}'; use linux or windows")
+            "message": format!("unknown platform '{platform}'; use linux or windows")
         }))),
     }
 }
@@ -130,25 +138,23 @@ async fn mark_download_completed(db: &sqlx::SqlitePool, order_id: &str) {
 ///
 /// Returns:
 /// - 200 + file stream on success (increments download_count atomically).
+/// - 400 invalid_platform for unknown explicit platform (omitted falls back to order's platform, KTD4).
 /// - 404 for unknown token.
+/// - 409 platform_mismatch when explicit platform != order.platform (omitted never 409s).
+/// - 503 platform_unavailable when `windows` requested but `BINARY_PATH_WINDOWS` is not configured (vs 500 if file missing on disk).
 /// - 410 Gone when expired, already completed, or all attempts used.
 /// - 500 on internal problems (never leaks a token the buyer can't actually use).
 ///
 /// The file name in the Content-Disposition header is derived from the chosen
 /// platform path (`BINARY_PATH_LINUX` / `BINARY_PATH` or `BINARY_PATH_WINDOWS`).
 ///
-/// Query: `GET /api/download?token=…&platform=linux|windows` (`platform` defaults to linux).
+/// Query: `GET /api/download?token=…&platform=linux|windows` (`platform` omitted → bound file, KTD4).
 #[get("/api/download")]
 pub async fn download(
     query: web::Query<DownloadQuery>,
     state: web::Data<AppState>,
 ) -> HttpResponse {
     let token = &query.token;
-
-    let product_path = match resolve_product_path(&state, &query.platform) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
 
     let order: Option<orders::Order> =
         match sqlx::query_as("SELECT * FROM orders WHERE download_token = ?")
@@ -174,6 +180,55 @@ pub async fn download(
                 "message": "unknown download token"
             }));
         }
+    };
+
+    // --- Platform binding (KTD4) — must precede availability so omitted falls back, explicit mismatch 409s, and 503 is not masked by 410 ---
+    // 1) Normalize order.platform; corrupt row → 500, never silent fallback to linux (KTD1 CHECK + security fix).
+    let normalized_order = match orders::normalize_platform(&order.platform) {
+        Some(p) => p,
+        None => {
+            error!(
+                "corrupt platform value in order {}: '{}'",
+                order.id, order.platform
+            );
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "internal_error",
+                "message": "corrupt platform in order"
+            }));
+        }
+    };
+
+    // 2) Resolve requested: None → bound file (no 409), Some → normalize else 400.
+    let normalized_requested = match &query.platform {
+        None => normalized_order.clone(),
+        Some(raw) => match orders::normalize_platform(raw) {
+            Some(p) => p,
+            None => {
+                return HttpResponse::BadRequest().json(serde_json::json!({
+                    "error": "invalid_platform",
+                    "message": format!("unknown platform '{raw}'; use linux or windows")
+                }));
+            }
+        },
+    };
+
+    // 3) 409 platform_mismatch on explicit mismatch (omitted never hits this because it cloned normalized_order).
+    if normalized_requested != normalized_order {
+        return HttpResponse::Conflict().json(serde_json::json!({
+            "error": "platform_mismatch",
+            "message": format!(
+                "This order is for {} — you requested {}",
+                normalized_order, normalized_requested
+            ),
+            "order_platform": normalized_order,
+            "requested_platform": normalized_requested,
+        }));
+    }
+
+    // 4) 503 if windows requested but not configured (not file-missing-on-disk, which is 500 later).
+    let product_path = match resolve_product_path(&state, &normalized_requested) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let now = chrono::Utc::now().timestamp();
@@ -249,7 +304,7 @@ pub async fn download(
             info!(
                 "download started id={} platform={} count={}",
                 order.id,
-                query.platform,
+                normalized_requested,
                 order.download_count + 1
             );
         }

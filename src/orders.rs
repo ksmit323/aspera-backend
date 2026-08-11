@@ -82,6 +82,10 @@ pub struct CreateOrderRequest {
     wallet_address: String,
     /// EVM chain id for the payment rail (must be an enabled shortlist rail).
     chain_id: u64,
+    /// Target platform for the paid file (`linux` | `windows`, case-insensitive; `win`/`lin`/`""` tolerated).
+    /// Optional at serde level — missing defaults to `linux` with a warn log (KTD2, rollout safety).
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 /// Successful response for order creation (201).
@@ -100,6 +104,7 @@ pub struct CreateOrderResponse {
     decimals: u8,
     amount_display: String,
     sign_message: String,
+    platform: String,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +142,8 @@ pub struct Order {
     pub chain_id: i64,
     /// Official USDC contract for this order's rail (denormalized at create).
     pub token_contract: Option<String>,
+    /// Bound platform for the paid file (`linux` | `windows`, normalized lowercase).
+    pub platform: String,
 }
 
 /// Download availability derived from an order row (single source of truth for API + download handler).
@@ -170,6 +177,18 @@ pub(crate) fn download_info(order: &Order) -> DownloadInfo {
     }
 }
 
+/// Normalize a raw platform string to canonical `linux` | `windows`.
+///
+/// Trims + lowercases. Accepts `windows`/`win` → `windows`, `linux`/`lin`/`""` (empty/whitespace) → `linux`.
+/// Unknown values → `None`. Shared by `POST /api/orders` and `GET /api/download`.
+pub(crate) fn normalize_platform(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "linux" | "lin" => Some("linux".to_string()),
+        "windows" | "win" => Some("windows".to_string()),
+        _ => None,
+    }
+}
+
 fn order_status_json(order: &Order) -> serde_json::Value {
     order_status_json_with_progress(order, None)
 }
@@ -187,6 +206,7 @@ fn order_status_json_with_progress(
         "download_available": info.available,
         "downloads_remaining": info.remaining,
         "chain_id": order.chain_id,
+        "platform": order.platform,
     });
     if let Some((confirmations, required)) = progress {
         if let Some(obj) = v.as_object_mut() {
@@ -286,6 +306,35 @@ pub async fn create_order(
     let wallet_address = wallet.to_lowercase();
     let id = uuid::Uuid::new_v4().to_string();
     let expected_amount: i64 = chain::EXPECTED_AMOUNT_MICROS as i64;
+
+    // Platform normalization — missing defaults to linux with warn (KTD2); win/lin/"" tolerated (KTD5).
+    let raw_platform = body.platform.as_deref().unwrap_or("");
+    let is_missing = body.platform.is_none();
+    let platform = match normalize_platform(raw_platform) {
+        Some(p) => {
+            if is_missing {
+                tracing::warn!(
+                    "create_order missing platform, defaulting to linux id={}",
+                    id
+                );
+            }
+            p
+        }
+        None => {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "error": "invalid_platform",
+                "message": format!("unknown platform '{}'; use linux or windows", raw_platform)
+            }));
+        }
+    };
+
+    // Gate windows orders when windows binary is not configured — fail fast before payment (KTD4, product-lens #4).
+    if platform == "windows" && state.binary_path_windows.is_none() {
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "error": "platform_unavailable",
+            "message": "Windows build is not configured on this server"
+        }));
+    }
     let created_at = chrono::Utc::now().timestamp();
     let sign_message = format!("aspera order {}", id);
     let token_contract = rail.usdc.clone();
@@ -293,8 +342,8 @@ pub async fn create_order(
 
     let insert_result = sqlx::query(
         r#"
-        INSERT INTO orders (id, wallet_address, expected_amount, status, created_at, chain_id, token_contract)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO orders (id, wallet_address, expected_amount, status, created_at, chain_id, token_contract, platform)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&id)
@@ -304,6 +353,7 @@ pub async fn create_order(
     .bind(created_at)
     .bind(chain_id)
     .bind(&token_contract)
+    .bind(&platform)
     .execute(&state.db)
     .await;
 
@@ -316,8 +366,8 @@ pub async fn create_order(
     }
 
     info!(
-        "order created id={} wallet={} amount={} chain_id={}",
-        id, wallet_address, expected_amount, chain_id
+        "order created id={} wallet={} amount={} chain_id={} platform={}",
+        id, wallet_address, expected_amount, chain_id, platform
     );
 
     let response = CreateOrderResponse {
@@ -330,6 +380,7 @@ pub async fn create_order(
         decimals: rail.decimals,
         amount_display: chain::EXPECTED_AMOUNT_DISPLAY.to_string(),
         sign_message,
+        platform,
     };
 
     HttpResponse::Created().json(response)
@@ -507,6 +558,7 @@ pub async fn submit_tx(
                 "confirmations": confirmations,
                 "confirmations_required": required,
                 "chain_id": order.chain_id,
+                "platform": order.platform,
             }))
         }
         crate::verifier::VerifyResult::Failed(reason) => {
@@ -539,6 +591,7 @@ pub async fn submit_tx(
                 "expires_at": expires_at,
                 "download_available": true,
                 "downloads_remaining": chain::DOWNLOAD_MAX_ATTEMPTS,
+                "platform": order.platform,
             }))
         }
     }
@@ -782,4 +835,106 @@ async fn record_order_paid(
     }
 
     Ok((download_token, expires_at))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_platform;
+
+    #[test]
+    fn normalize_platform_empty_and_whitespace_is_linux() {
+        assert_eq!(normalize_platform(""), Some("linux".to_string()));
+        assert_eq!(normalize_platform("  "), Some("linux".to_string()));
+        assert_eq!(normalize_platform("\t\n"), Some("linux".to_string()));
+    }
+
+    #[test]
+    fn normalize_platform_linux_aliases() {
+        assert_eq!(normalize_platform("linux"), Some("linux".to_string()));
+        assert_eq!(normalize_platform("lin"), Some("linux".to_string()));
+        assert_eq!(normalize_platform("LIN"), Some("linux".to_string()));
+        assert_eq!(normalize_platform("  Linux  "), Some("linux".to_string()));
+        assert_eq!(normalize_platform("LiN"), Some("linux".to_string()));
+    }
+
+    #[test]
+    fn normalize_platform_windows_aliases() {
+        assert_eq!(normalize_platform("windows"), Some("windows".to_string()));
+        assert_eq!(normalize_platform("win"), Some("windows".to_string()));
+        assert_eq!(normalize_platform("WIN"), Some("windows".to_string()));
+        assert_eq!(
+            normalize_platform("  Windows  "),
+            Some("windows".to_string())
+        );
+        assert_eq!(normalize_platform("Win"), Some("windows".to_string()));
+    }
+
+    #[test]
+    fn normalize_platform_invalid() {
+        assert_eq!(normalize_platform("macos"), None);
+        assert_eq!(normalize_platform("ubuntu"), None);
+        assert_eq!(normalize_platform("windows "), Some("windows".to_string())); // trim handles trailing
+        assert_eq!(normalize_platform(" windows x"), None);
+    }
+
+    #[test]
+    fn normalize_platform_trim_handling() {
+        assert_eq!(
+            normalize_platform("  windows  "),
+            Some("windows".to_string())
+        );
+        assert_eq!(normalize_platform("  linux  "), Some("linux".to_string()));
+        assert_eq!(normalize_platform("  lin  "), Some("linux".to_string()));
+        assert_eq!(normalize_platform("  win  "), Some("windows".to_string()));
+    }
+
+    #[tokio::test]
+    async fn migration_platform_column_exists_and_check_enforced() {
+        // In-memory DB via db::init_db runs all migrations including 0004_platform.
+        let pool = crate::db::init_db("sqlite::memory:")
+            .await
+            .expect("init memory db");
+        // PRAGMA check: column exists with correct definition
+        let row: (String,) =
+            sqlx::query_as("SELECT sql FROM sqlite_master WHERE type='table' AND name='orders'")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch sql");
+        let sql = row.0;
+        assert!(
+            sql.contains("platform TEXT NOT NULL DEFAULT 'linux'"),
+            "platform column missing or wrong: {sql}"
+        );
+        assert!(
+            sql.contains("CHECK(platform IN"),
+            "CHECK constraint missing: {sql}"
+        );
+
+        // DEFAULT backfill: insert without platform → linux
+        sqlx::query(
+            "INSERT INTO orders (id, wallet_address, expected_amount, status, created_at, chain_id) VALUES ('test-default', '0x1111111111111111111111111111111111111111', 50000000, 'pending', 0, 8453)"
+        )
+        .execute(&pool)
+        .await
+        .expect("insert without platform");
+        let platform: (String,) =
+            sqlx::query_as("SELECT platform FROM orders WHERE id='test-default'")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch platform");
+        assert_eq!(platform.0, "linux");
+
+        // CHECK rejects invalid platform
+        let err = sqlx::query(
+            "INSERT INTO orders (id, wallet_address, expected_amount, status, created_at, chain_id, platform) VALUES ('test-bad', '0x2222222222222222222222222222222222222222', 50000000, 'pending', 0, 8453, 'macos')"
+        )
+        .execute(&pool)
+        .await
+        .expect_err("should reject macos");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("CHECK") || msg.contains("constraint"),
+            "wrong error for CHECK violation: {msg}"
+        );
+    }
 }

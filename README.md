@@ -52,7 +52,7 @@ The backend exposes four main endpoints and performs all payment validation sync
    - On success a one-time `download_token` is minted.
 
 4. **Download** (`GET /api/download?token=...&platform=linux|windows`)
-   - `platform` defaults to `linux` if omitted.
+   - `platform` omitted → bound file (`order.platform`); old `linux` orders still serve `linux`, `windows` orders serve `win.exe`. Explicit mismatch → `409 platform_mismatch`.
    - Token must exist, not be expired, and have remaining uses (< 3).
    - Backend atomically increments the counter and streams the chosen product with the correct `Content-Disposition`.
 
