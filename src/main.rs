@@ -37,7 +37,10 @@ pub(crate) struct AppState {
     pub(crate) recipient_address: Address, // pre-parsed at startup; read by submit-tx/get_order handlers (orders.rs)
     pub(crate) rails: HashMap<u64, Rail>,
     pub(crate) http_client: reqwest::Client, // single pooled client; read by submit-tx/get_order (orders.rs)
-    pub(crate) binary_path: PathBuf,         // from BINARY_PATH env; used only by download handler
+    /// Linux product tarball (BINARY_PATH_LINUX or BINARY_PATH).
+    pub(crate) binary_path_linux: PathBuf,
+    /// Windows NSIS installer (BINARY_PATH_WINDOWS); None if not configured.
+    pub(crate) binary_path_windows: Option<PathBuf>,
     pub(crate) allowed_origins: Vec<String>, // from ALLOWED_ORIGIN_PROD + ALLOWED_ORIGIN_DEV env; used for CORS lockdown in server.rs
 }
 
@@ -66,7 +69,8 @@ async fn main() -> std::io::Result<()> {
         recipient_address: config.recipient_address,
         rails: config.rails,
         http_client: config.http_client,
-        binary_path: config.binary_path,
+        binary_path_linux: config.binary_path_linux,
+        binary_path_windows: config.binary_path_windows,
         allowed_origins: config.allowed_origins,
     };
 

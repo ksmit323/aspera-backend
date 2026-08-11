@@ -22,7 +22,10 @@ pub struct Config {
     /// Enabled rails keyed by chain_id (must include Base when multi-rail is on).
     pub rails: HashMap<u64, Rail>,
     pub http_client: Client,
-    pub binary_path: PathBuf,
+    /// Linux product archive (AppImage + deb tarball). From BINARY_PATH_LINUX or BINARY_PATH.
+    pub binary_path_linux: PathBuf,
+    /// Windows NSIS installer. From BINARY_PATH_WINDOWS (optional until configured).
+    pub binary_path_windows: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
 }
 
@@ -72,17 +75,35 @@ impl Config {
             .build()
             .expect("failed to build reqwest client");
 
-        let binary_path: PathBuf = env::var("BINARY_PATH")
-            .unwrap_or_else(|_| {
-                warn!("BINARY_PATH env var not set; download endpoint will fail until configured");
-                "./aspera-linux-x64.tar.gz".to_string()
+        // Linux product: BINARY_PATH_LINUX preferred; BINARY_PATH kept for prod compat.
+        let binary_path_linux: PathBuf = env_nonempty("BINARY_PATH_LINUX")
+            .or_else(|| env_nonempty("BINARY_PATH"))
+            .unwrap_or_else(|| {
+                warn!(
+                    "BINARY_PATH_LINUX / BINARY_PATH not set; linux download will fail until configured"
+                );
+                "./aspera-product-linux.tar.gz".to_string()
             })
             .into();
-        if !binary_path.exists() {
+        if !binary_path_linux.exists() {
             warn!(
-                "BINARY_PATH file does not exist at startup: {}",
-                binary_path.display()
+                "Linux product file does not exist at startup: {}",
+                binary_path_linux.display()
             );
+        }
+
+        let binary_path_windows: Option<PathBuf> = env_nonempty("BINARY_PATH_WINDOWS").map(|p| {
+            let path = PathBuf::from(p);
+            if !path.exists() {
+                warn!(
+                    "BINARY_PATH_WINDOWS file does not exist at startup: {}",
+                    path.display()
+                );
+            }
+            path
+        });
+        if binary_path_windows.is_none() {
+            warn!("BINARY_PATH_WINDOWS not set; platform=windows downloads will return 503");
         }
 
         let mut allowed_origins: Vec<String> = Vec::new();
@@ -108,7 +129,8 @@ impl Config {
             recipient_address,
             rails,
             http_client,
-            binary_path,
+            binary_path_linux,
+            binary_path_windows,
             allowed_origins,
         }
     }

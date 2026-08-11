@@ -51,9 +51,10 @@ The backend exposes four main endpoints and performs all payment validation sync
      - A `Transfer` event exists from the payer to the recipient for ≥ the expected amount (decoded via `ethabi`).
    - On success a one-time `download_token` is minted.
 
-4. **Download** (`GET /api/download?token=...`)
+4. **Download** (`GET /api/download?token=...&platform=linux|windows`)
+   - `platform` defaults to `linux` if omitted.
    - Token must exist, not be expired, and have remaining uses (< 3).
-   - Backend atomically increments the counter and streams the binary with the correct `Content-Disposition`.
+   - Backend atomically increments the counter and streams the chosen product with the correct `Content-Disposition`.
 
 All state transitions (order created, tx submitted, signature verified, verification result, order paid, download served) are logged.
 
@@ -79,7 +80,9 @@ cp .env.example .env
 DATABASE_URL=sqlite:./aspera.db
 RPC_URL=https://mainnet.base.org          # or your Alchemy/Base RPC
 RECIPIENT_WALLET=0xYourPersonalWallet     # must be valid 0x address
-BINARY_PATH=./aspera-linux-x64.tar.gz     # path to the file served after payment
+BINARY_PATH_LINUX=./aspera-product-linux.tar.gz   # Linux AppImage+deb archive
+BINARY_PATH=./aspera-product-linux.tar.gz         # legacy alias (same as LINUX)
+BINARY_PATH_WINDOWS=./aspera-product-win.exe      # Windows NSIS installer
 ALLOWED_ORIGIN_DEV=http://localhost:3000  # local Next.js (at least one CORS origin required)
 # ALLOWED_ORIGIN_PROD=https://asperacoding.com
 PORT=3001
@@ -109,12 +112,13 @@ All configuration is loaded from the environment at startup. Missing required va
 | `DATABASE_URL`     | Yes      | SQLite connection string (e.g. `sqlite:./aspera.db` or `sqlite:///var/aspera/aspera.db`) |
 | `RPC_URL`          | Yes      | Base mainnet HTTP RPC endpoint                                                           |
 | `RECIPIENT_WALLET` | Yes      | 0x-prefixed address that will receive USDC payments (validated at startup)               |
-| `BINARY_PATH`      | Yes\*    | Filesystem path to the tarball/binary served by the download endpoint                    |
+| `BINARY_PATH` / `BINARY_PATH_LINUX` | Yes\* | Linux product tarball (`platform=linux`, default) |
+| `BINARY_PATH_WINDOWS` | No\* | Windows NSIS installer (`platform=windows`); 503 if unset |
 | `ALLOWED_ORIGIN_DEV`  | One of\* | Local frontend origin for CORS (e.g. `http://localhost:3000`)                         |
 | `ALLOWED_ORIGIN_PROD` | One of\* | Production frontend origin for CORS (e.g. `https://asperacoding.com`)                 |
 | `PORT`             | No       | HTTP port (default: 3001)                                                                |
 
-\*If `BINARY_PATH` is missing or the file does not exist at startup, the server logs a warning but continues. Downloads will fail until the file is present.
+\*If a product path is missing or the file does not exist at startup, the server logs a warning but continues. That platform's downloads fail until the file is present.
 
 \*At least one of `ALLOWED_ORIGIN_DEV` / `ALLOWED_ORIGIN_PROD` must be set or the process exits.
 
@@ -181,10 +185,11 @@ Returns current status and `download_token` (null unless paid).
 ### Download
 
 ```
-GET /api/download?token=...
+GET /api/download?token=...&platform=linux
+GET /api/download?token=...&platform=windows
 ```
 
-Streams the binary on success (increments usage count atomically). Returns 410 when expired or attempts exhausted.
+Streams the Linux tarball or Windows installer (increments usage count atomically). Returns 410 when expired or attempts exhausted; 400 for unknown platform; 503 if Windows is not configured.
 
 ## Development
 

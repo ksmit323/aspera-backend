@@ -30,6 +30,30 @@ use crate::AppState;
 #[derive(Deserialize)]
 struct DownloadQuery {
     token: String,
+    /// `linux` (default) or `windows` — separate product files on the server.
+    #[serde(default = "default_platform")]
+    platform: String,
+}
+
+fn default_platform() -> String {
+    "linux".to_string()
+}
+
+fn resolve_product_path(state: &AppState, platform: &str) -> Result<std::path::PathBuf, HttpResponse> {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "linux" | "lin" | "" => Ok(state.binary_path_linux.clone()),
+        "windows" | "win" => match &state.binary_path_windows {
+            Some(p) => Ok(p.clone()),
+            None => Err(HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                "error": "platform_unavailable",
+                "message": "Windows build is not configured on this server"
+            }))),
+        },
+        other => Err(HttpResponse::BadRequest().json(serde_json::json!({
+            "error": "invalid_platform",
+            "message": format!("unknown platform '{other}'; use linux or windows")
+        }))),
+    }
 }
 
 /// Wraps a byte stream and marks the order complete when the stream ends without error.
@@ -107,14 +131,21 @@ async fn mark_download_completed(db: &sqlx::SqlitePool, order_id: &str) {
 /// - 410 Gone when expired, already completed, or all attempts used.
 /// - 500 on internal problems (never leaks a token the buyer can't actually use).
 ///
-/// The file name in the Content-Disposition header is derived from `BINARY_PATH`
-/// so the same code works for future platform builds.
+/// The file name in the Content-Disposition header is derived from the chosen
+/// platform path (`BINARY_PATH_LINUX` / `BINARY_PATH` or `BINARY_PATH_WINDOWS`).
+///
+/// Query: `GET /api/download?token=…&platform=linux|windows` (`platform` defaults to linux).
 #[get("/api/download")]
 pub async fn download(
     query: web::Query<DownloadQuery>,
     state: web::Data<AppState>,
 ) -> HttpResponse {
     let token = &query.token;
+
+    let product_path = match resolve_product_path(&state, &query.platform) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     let order: Option<orders::Order> =
         match sqlx::query_as("SELECT * FROM orders WHERE download_token = ?")
@@ -159,21 +190,21 @@ pub async fn download(
         }));
     }
 
-    let filename = std::path::Path::new(&state.binary_path)
+    let filename = product_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("download")
         .to_string();
 
     // Open the file *before* the atomic UPDATE.
-    // A server-side failure (missing BINARY_PATH, permissions, disk, etc.) must not
+    // A server-side failure (missing product file, permissions, disk, etc.) must not
     // consume one of the buyer's allowed download starts.
-    let file = match File::open(&state.binary_path).await {
+    let file = match File::open(&product_path).await {
         Ok(f) => f,
         Err(e) => {
             error!(
-                "failed to open BINARY_PATH {}: {}",
-                state.binary_path.display(),
+                "failed to open product file {}: {}",
+                product_path.display(),
                 e
             );
             return HttpResponse::InternalServerError().json(serde_json::json!({
@@ -189,8 +220,8 @@ pub async fn download(
         Ok(meta) => meta.len(),
         Err(e) => {
             error!(
-                "failed to read metadata for BINARY_PATH {}: {}",
-                state.binary_path.display(),
+                "failed to read metadata for {}: {}",
+                product_path.display(),
                 e
             );
             return HttpResponse::InternalServerError().json(serde_json::json!({
@@ -213,8 +244,9 @@ pub async fn download(
     match update {
         Ok(res) if res.rows_affected() == 1 => {
             info!(
-                "download started id={} count={}",
+                "download started id={} platform={} count={}",
                 order.id,
+                query.platform,
                 order.download_count + 1
             );
         }
