@@ -39,7 +39,10 @@ fn default_platform() -> String {
     "linux".to_string()
 }
 
-fn resolve_product_path(state: &AppState, platform: &str) -> Result<std::path::PathBuf, HttpResponse> {
+fn resolve_product_path(
+    state: &AppState,
+    platform: &str,
+) -> Result<std::path::PathBuf, HttpResponse> {
     match platform.trim().to_ascii_lowercase().as_str() {
         "linux" | "lin" | "" => Ok(state.binary_path_linux.clone()),
         "windows" | "win" => match &state.binary_path_windows {
