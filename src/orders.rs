@@ -55,9 +55,6 @@ pub async fn list_rails(state: web::Data<AppState>) -> impl Responder {
             serde_json::json!({
                 "chain_id": r.chain_id,
                 "name": r.name,
-                "usdc": r.usdc,
-                "decimals": r.decimals,
-                "amount_raw": r.expected_token_raw_str(),
                 "tokens": rail_tokens_json(r),
             })
         })
