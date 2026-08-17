@@ -58,6 +58,7 @@ pub async fn list_rails(state: web::Data<AppState>) -> impl Responder {
                 "usdc": r.usdc,
                 "decimals": r.decimals,
                 "amount_raw": r.expected_token_raw_str(),
+                "tokens": r.tokens.iter().map(token_json).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -85,7 +86,7 @@ pub struct CreateOrderRequest {
 }
 
 /// Successful response for order creation (201).
-/// Contains everything the buyer needs to construct and sign the USDC transfer.
+/// Contains everything the buyer needs to construct and sign the stable transfer (KTD2).
 #[derive(Serialize)]
 pub struct CreateOrderResponse {
     order_id: String,
@@ -101,6 +102,7 @@ pub struct CreateOrderResponse {
     amount_display: String,
     sign_message: String,
     platform: String,
+    tokens: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +144,9 @@ pub struct Order {
     pub token_contract: Option<String>,
     /// Bound platform for the paid file (`linux` | `windows`, normalized lowercase).
     pub platform: String,
+    /// Which official token actually paid (KTD5). Null until paid.
+    pub paid_token_symbol: Option<String>,
+    pub paid_token_contract: Option<String>,
 }
 
 /// Download availability derived from an order row (single source of truth for API + download handler).
@@ -191,6 +196,16 @@ fn order_status_json(order: &Order) -> serde_json::Value {
     order_status_json_with_progress(order, None)
 }
 
+/// Per-token advertised entry (KTD2/KTD6).
+fn token_json(t: &chain::AcceptedToken) -> serde_json::Value {
+    serde_json::json!({
+        "symbol": t.symbol,
+        "contract": t.contract,
+        "decimals": t.decimals,
+        "amount_raw": t.expected_token_raw_str(),
+    })
+}
+
 /// Optional confirmation progress while status is still `submitted` (poll path).
 fn order_status_json_with_progress(
     order: &Order,
@@ -205,6 +220,8 @@ fn order_status_json_with_progress(
         "downloads_remaining": info.remaining,
         "chain_id": order.chain_id,
         "platform": order.platform,
+        "paid_token_symbol": order.paid_token_symbol,
+        "paid_token_contract": order.paid_token_contract,
     });
     if let Some((confirmations, required)) = progress {
         if let Some(obj) = v.as_object_mut() {
@@ -379,6 +396,7 @@ pub async fn create_order(
         amount_display: chain::EXPECTED_AMOUNT_DISPLAY.to_string(),
         sign_message,
         platform,
+        tokens: rail.tokens.iter().map(token_json).collect(),
     };
 
     HttpResponse::Created().json(response)
@@ -570,22 +588,30 @@ pub async fn submit_tx(
         crate::verifier::VerifyResult::Ok {
             paid_amount,
             block_number,
-            paid_symbol: _,
-            paid_contract: _,
+            paid_symbol,
+            paid_contract,
         } => {
-            // Audit column is micro-USD (fits i64); convert from token raw via rail decimals.
-            // U2: rail topology keeps USDC 6/6 and BNB 18/18 for both tokens, so rail.decimals
-            // matches the matched token's decimals today. U3 will convert with the matched token's
-            // decimals and persist paid identity (KTD5/KTD6).
-            let paid_audit = chain::token_raw_to_product_micros(paid_amount, rail.decimals);
-            let (download_token, expires_at) =
-                match record_order_paid(&state.db, &order.id, paid_audit, block_number).await {
-                    Ok(v) => v,
-                    Err(resp) => return resp,
-                };
+            let paid_decimals = rail
+                .token_by_contract(&paid_contract)
+                .map(|tok| tok.decimals)
+                .unwrap_or(rail.decimals);
+            let paid_audit = chain::token_raw_to_product_micros(paid_amount, paid_decimals);
+            let (download_token, expires_at) = match record_order_paid(
+                &state.db,
+                &order.id,
+                paid_audit,
+                block_number,
+                &paid_symbol,
+                &paid_contract,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
             info!(
-                "order paid id={} paid_token_raw={} paid_micros={} block_number={}",
-                order.id, paid_amount, paid_audit, block_number
+                "order paid id={} paid_token={} paid_token_raw={} paid_micros={} block_number={}",
+                order.id, paid_symbol, paid_amount, paid_audit, block_number
             );
             HttpResponse::Ok().json(serde_json::json!({
                 "status": OrderStatus::Paid.as_str(),
@@ -594,6 +620,8 @@ pub async fn submit_tx(
                 "download_available": true,
                 "downloads_remaining": chain::DOWNLOAD_MAX_ATTEMPTS,
                 "platform": order.platform,
+                "paid_token_symbol": paid_symbol,
+                "paid_token_contract": paid_contract,
             }))
         }
     }
@@ -687,17 +715,27 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                 VerifyResult::Ok {
                     paid_amount,
                     block_number,
-                    paid_symbol: _,
-                    paid_contract: _,
+                    paid_symbol,
+                    paid_contract,
                 } => {
-                    let paid_audit = chain::token_raw_to_product_micros(paid_amount, rail.decimals);
-                    let (download_token, expires_at) =
-                        match record_order_paid(&state.db, &order.id, paid_audit, block_number)
-                            .await
-                        {
-                            Ok(v) => v,
-                            Err(resp) => return resp,
-                        };
+                    let paid_decimals = rail
+                        .token_by_contract(&paid_contract)
+                        .map(|tok| tok.decimals)
+                        .unwrap_or(rail.decimals);
+                    let paid_audit = chain::token_raw_to_product_micros(paid_amount, paid_decimals);
+                    let (download_token, expires_at) = match record_order_paid(
+                        &state.db,
+                        &order.id,
+                        paid_audit,
+                        block_number,
+                        &paid_symbol,
+                        &paid_contract,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(resp) => return resp,
+                    };
 
                     order.status = OrderStatus::Paid;
                     order.paid_amount = Some(paid_audit);
@@ -707,9 +745,11 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                     order.download_token = Some(download_token);
                     order.token_expires_at = Some(expires_at);
                     order.paid_at = Some(chrono::Utc::now().timestamp());
+                    order.paid_token_symbol = Some(paid_symbol.clone());
+                    order.paid_token_contract = Some(paid_contract.clone());
                     info!(
-                        "order paid (poll) id={} paid_token_raw={} paid_micros={} block_number={}",
-                        order.id, paid_amount, paid_audit, block_number
+                        "order paid (poll) id={} paid_token={} paid_token_raw={} paid_micros={} block_number={}",
+                        order.id, paid_symbol, paid_amount, paid_audit, block_number
                     );
                 }
             },
@@ -785,6 +825,8 @@ async fn record_order_paid(
     order_id: &str,
     paid_amount_micros: i64,
     block_number: u64,
+    paid_token_symbol: &str,
+    paid_token_contract: &str,
 ) -> Result<(String, i64), HttpResponse> {
     let download_token = generate_download_token();
     let now = chrono::Utc::now().timestamp();
@@ -813,7 +855,9 @@ async fn record_order_paid(
             block_number = ?,
             download_token = ?,
             token_expires_at = ?,
-            paid_at = ?
+            paid_at = ?,
+            paid_token_symbol = ?,
+            paid_token_contract = ?
         WHERE id = ?
         "#,
     )
@@ -823,6 +867,8 @@ async fn record_order_paid(
     .bind(&download_token)
     .bind(expires_at)
     .bind(now)
+    .bind(paid_token_symbol)
+    .bind(paid_token_contract)
     .bind(order_id)
     .execute(db)
     .await
@@ -889,6 +935,76 @@ mod tests {
         assert_eq!(normalize_platform("  linux  "), Some("linux".to_string()));
         assert_eq!(normalize_platform("  lin  "), Some("linux".to_string()));
         assert_eq!(normalize_platform("  win  "), Some("windows".to_string()));
+    }
+
+    #[tokio::test]
+    async fn paid_token_columns_migrated_and_old_rows_load() {
+        let pool = crate::db::init_db("sqlite::memory:")
+            .await
+            .expect("init memory db");
+        let row: (String,) =
+            sqlx::query_as("SELECT sql FROM sqlite_master WHERE type='table' AND name='orders'")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch sql");
+        let sql = row.0;
+        assert!(
+            sql.contains("paid_token_symbol"),
+            "paid_token_symbol missing: {sql}"
+        );
+        assert!(
+            sql.contains("paid_token_contract"),
+            "paid_token_contract missing: {sql}"
+        );
+        // Old INSERT without paid_token_* still works (nullable) and SELECT * maps to None.
+        sqlx::query(
+            "INSERT INTO orders (id, wallet_address, expected_amount, status, created_at, chain_id, token_contract, platform) VALUES ('old-row', '0x1111111111111111111111111111111111111111', 50000000, 'pending', 0, 8453, '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', 'linux')"
+        )
+        .execute(&pool)
+        .await
+        .expect("insert old row");
+        let order: super::Order = sqlx::query_as("SELECT * FROM orders WHERE id = 'old-row'")
+            .fetch_one(&pool)
+            .await
+            .expect("select old row");
+        assert_eq!(order.paid_token_symbol, None);
+        assert_eq!(order.paid_token_contract, None);
+        // Writing paid identity works and round-trips.
+        super::record_order_paid(&pool, "old-row", 50_000_000, 42, "USDT", "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2")
+            .await
+            .expect("record paid should succeed (test helper returns HttpResponse on err, unwrap ok variant)");
+        let paid: super::Order = sqlx::query_as("SELECT * FROM orders WHERE id = 'old-row'")
+            .fetch_one(&pool)
+            .await
+            .expect("select paid row");
+        assert_eq!(paid.status, super::OrderStatus::Paid);
+        assert_eq!(paid.paid_token_symbol.as_deref(), Some("USDT"));
+        assert_eq!(
+            paid.paid_token_contract.as_deref(),
+            Some("0xfde4c96c8593536e31f229ea8f37b2ada2699bb2")
+        );
+        assert!(paid.download_token.is_some());
+        // Status JSON exposes paid identity when paid.
+        let v = super::order_status_json(&paid);
+        assert_eq!(v["paid_token_symbol"], serde_json::json!("USDT"));
+        assert_eq!(
+            v["paid_token_contract"],
+            serde_json::json!("0xfde4c96c8593536e31f229ea8f37b2ada2699bb2")
+        );
+        // Pending still has nulls.
+        sqlx::query(
+            "INSERT INTO orders (id, wallet_address, expected_amount, status, created_at, chain_id, token_contract, platform) VALUES ('pending-row', '0x2222222222222222222222222222222222222222', 50000000, 'pending', 1, 8453, '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', 'linux')"
+        )
+        .execute(&pool)
+        .await
+        .expect("insert pending");
+        let pending: super::Order = sqlx::query_as("SELECT * FROM orders WHERE id = 'pending-row'")
+            .fetch_one(&pool)
+            .await
+            .expect("select pending");
+        let pv = super::order_status_json(&pending);
+        assert!(pv["paid_token_symbol"].is_null());
+        assert!(pv["paid_token_contract"].is_null());
     }
 
     #[tokio::test]

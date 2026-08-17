@@ -1,8 +1,8 @@
 # Aspera Backend
 
-A production-grade Rust backend service that enables secure, on-demand USDC payments on Base for one-time purchases of the Aspera desktop application.
+A production-grade Rust backend service that enables secure, on-demand USDC/USDT payments on Base, Ethereum, Arbitrum, and BNB Chain for one-time purchases of the Aspera desktop application.
 
-Buyers create an order, send USDC directly on-chain to a recipient wallet, prove control of the sending address via an EIP-191 signature, and receive a short-lived, limited-use download token. The service performs real-time on-chain verification without relying on background indexers or third-party payment processors.
+Buyers create an order, send official USDC or official USDT directly on-chain to a recipient wallet, prove control of the sending address via an EIP-191 signature, and receive a short-lived, limited-use download token. The service performs real-time on-chain verification without relying on background indexers or third-party payment processors. Each enabled rail (Base, Ethereum, Arbitrum, BNB Chain) accepts both official stables as an accepted set (50 whole tokens of either asset pays the $50 order); the backend advertises the set and records which token arrived. The existing USDC create/rails fields remain backward compatible.
 
 ## Features
 
@@ -110,8 +110,13 @@ All configuration is loaded from the environment at startup. Missing required va
 | Variable           | Required | Description                                                                              |
 | ------------------ | -------- | ---------------------------------------------------------------------------------------- |
 | `DATABASE_URL`     | Yes      | SQLite connection string (e.g. `sqlite:./aspera.db` or `sqlite:///var/aspera/aspera.db`) |
-| `RPC_URL`          | Yes      | Base mainnet HTTP RPC endpoint                                                           |
-| `RECIPIENT_WALLET` | Yes      | 0x-prefixed address that will receive USDC payments (validated at startup)               |
+| `RPC_URL` / `RPC_URL_BASE` | Yes\*  | Base mainnet HTTP RPC endpoint (legacy `RPC_URL` enables Base only)                           |
+| `RPC_URL_ETHEREUM` | No\*     | Ethereum RPC (when set, Ethereum rail is enabled)                                        |
+| `RPC_URL_ARBITRUM` | No\*     | Arbitrum RPC (when set, Arbitrum rail is enabled)                                        |
+| `RPC_URL_BNB`      | No\*     | BNB Chain RPC (when set, BNB rail is enabled)                                            |
+| `USDC_*` / `USDT_*`| No       | Per-rail contract overrides (`USDC_BASE`, `USDT_BASE`, etc.); decimals stay pinned (KTD1/KTD6) |
+| `ENABLE_RAIL_*`    | No       | `0`/`false`/`no`/`off` disables a rail even when its RPC is set                         |
+| `RECIPIENT_WALLET` | Yes      | 0x-prefixed address that will receive USDC/USDT payments (validated at startup)      |
 | `BINARY_PATH` / `BINARY_PATH_LINUX` | Yes\* | Linux product tarball (`platform=linux`, default) |
 | `BINARY_PATH_WINDOWS` | No\* | Windows NSIS installer (`platform=windows`); 503 if unset |
 | `ALLOWED_ORIGIN_DEV`  | One of\* | Local frontend origin for CORS (e.g. `http://localhost:3000`)                         |
