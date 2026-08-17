@@ -58,7 +58,7 @@ pub async fn list_rails(state: web::Data<AppState>) -> impl Responder {
                 "usdc": r.usdc,
                 "decimals": r.decimals,
                 "amount_raw": r.expected_token_raw_str(),
-                "tokens": r.tokens.iter().map(token_json).collect::<Vec<_>>(),
+                "tokens": rail_tokens_json(r),
             })
         })
         .collect();
@@ -204,6 +204,18 @@ fn token_json(t: &chain::AcceptedToken) -> serde_json::Value {
         "decimals": t.decimals,
         "amount_raw": t.expected_token_raw_str(),
     })
+}
+
+fn rail_tokens_json(rail: &Rail) -> Vec<serde_json::Value> {
+    rail.tokens.iter().map(token_json).collect()
+}
+
+fn paid_micros(rail: &Rail, paid_contract: &str, paid_amount: u128) -> i64 {
+    let decimals = rail
+        .token_by_contract(paid_contract)
+        .map(|t| t.decimals)
+        .unwrap_or(rail.decimals);
+    chain::token_raw_to_product_micros(paid_amount, decimals)
 }
 
 /// Optional confirmation progress while status is still `submitted` (poll path).
@@ -396,7 +408,7 @@ pub async fn create_order(
         amount_display: chain::EXPECTED_AMOUNT_DISPLAY.to_string(),
         sign_message,
         platform,
-        tokens: rail.tokens.iter().map(token_json).collect(),
+        tokens: rail_tokens_json(rail),
     };
 
     HttpResponse::Created().json(response)
@@ -591,11 +603,7 @@ pub async fn submit_tx(
             paid_symbol,
             paid_contract,
         } => {
-            let paid_decimals = rail
-                .token_by_contract(&paid_contract)
-                .map(|tok| tok.decimals)
-                .unwrap_or(rail.decimals);
-            let paid_audit = chain::token_raw_to_product_micros(paid_amount, paid_decimals);
+            let paid_audit = paid_micros(rail, &paid_contract, paid_amount);
             let (download_token, expires_at) = match record_order_paid(
                 &state.db,
                 &order.id,
@@ -718,11 +726,7 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                     paid_symbol,
                     paid_contract,
                 } => {
-                    let paid_decimals = rail
-                        .token_by_contract(&paid_contract)
-                        .map(|tok| tok.decimals)
-                        .unwrap_or(rail.decimals);
-                    let paid_audit = chain::token_raw_to_product_micros(paid_amount, paid_decimals);
+                    let paid_audit = paid_micros(rail, &paid_contract, paid_amount);
                     let (download_token, expires_at) = match record_order_paid(
                         &state.db,
                         &order.id,
