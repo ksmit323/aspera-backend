@@ -151,26 +151,19 @@ pub async fn verify_tx(
         ));
     }
 
-    // Build map contract_lc -> token for accepted-set lookup (KTD4, KTD6).
-    // Keep lowercased contracts for case-insensitive compare.
-    use std::collections::HashMap;
-    let mut token_by_contract: HashMap<String, &AcceptedToken> = HashMap::new();
-    for t in accepted_tokens {
-        token_by_contract.insert(t.contract.to_lowercase(), t);
-    }
-    let transfer_topic_lc = TRANSFER_TOPIC.to_lowercase();
-
     // KTD4: scan every log; succeed on first *qualifying* log.
     for log in &receipt.logs {
         if log.topics.len() != 3 {
             continue;
         }
-        if log.topics[0].to_lowercase() != transfer_topic_lc {
+        if !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC) {
             continue;
         }
-        let contract_lc = log.address.to_lowercase();
-        let token = match token_by_contract.get(&contract_lc) {
-            Some(t) => *t,
+        let token = match accepted_tokens
+            .iter()
+            .find(|t| t.contract.eq_ignore_ascii_case(&log.address))
+        {
+            Some(t) => t,
             None => continue, // unofficial contract (R5)
         };
         let to = match topic_to_address(&log.topics[2]) {
@@ -187,30 +180,10 @@ pub async fn verify_tx(
         if from != expected_payer {
             continue; // per-log skip, not terminal Failed
         }
-        // Decode Transfer value (uint256 in data).
-        let data_hex = log.data.trim_start_matches("0x").trim_start_matches("0X");
-        let data_bytes = match hex::decode(data_hex) {
-            Ok(b) => b,
-            Err(_) => continue,
+        let Some(paid_amount) = decode_transfer_amount(&log.data) else {
+            continue;
         };
-        let decoded = match decode(&[ParamType::Uint(256)], &data_bytes) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let value_u256 = match decoded.into_iter().next() {
-            Some(v) => match v.into_uint() {
-                Some(u) => u,
-                None => continue,
-            },
-            None => continue,
-        };
-        let paid_amount: u128 = match value_u256.try_into() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let expected_raw =
-            crate::chain::token_amount_raw(crate::chain::EXPECTED_AMOUNT_MICROS, token.decimals);
-        if paid_amount < expected_raw {
+        if paid_amount < token.expected_token_raw() {
             continue; // underpay for this token's decimals (KTD6); try next log
         }
         // Qualifying log found — overpay accepted.
@@ -313,6 +286,14 @@ fn topic_to_address(topic: &str) -> Result<Address> {
     let mut addr = [0u8; 20];
     addr.copy_from_slice(&bytes[12..32]);
     Ok(Address::from(addr))
+}
+
+fn decode_transfer_amount(data: &str) -> Option<u128> {
+    let hex = data.trim_start_matches("0x").trim_start_matches("0X");
+    let bytes = hex::decode(hex).ok()?;
+    let decoded = decode(&[ParamType::Uint(256)], &bytes).ok()?;
+    let value = decoded.into_iter().next()?.into_uint()?;
+    value.try_into().ok()
 }
 
 #[cfg(test)]

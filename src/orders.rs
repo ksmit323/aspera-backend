@@ -26,7 +26,6 @@ use crate::AppState;
 async fn verify_order_on_rail(
     client: &reqwest::Client,
     rail: &Rail,
-    _order: &Order,
     recipient: Address,
     payer: Address,
     tx_hash: &str,
@@ -518,7 +517,6 @@ pub async fn submit_tx(
     let verify_result = match verify_order_on_rail(
         &client,
         rail,
-        &order,
         recipient_addr,
         wallet_addr,
         &tx_hash,
@@ -662,7 +660,6 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
         match verify_order_on_rail(
             &client,
             rail,
-            &order,
             recipient_addr,
             payer_addr,
             order.tx_hash.as_deref().unwrap_or(""),
