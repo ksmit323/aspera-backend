@@ -19,29 +19,26 @@ use crate::chain::{self, Rail};
 use crate::verifier::VerifyResult;
 use crate::AppState;
 
-/// Shared rail-bound verify for submit-tx and poll (same USDC / amount / chain binding).
+/// Shared rail-bound verify for submit-tx and poll (rail accepted set — KTD3/KTD4).
+///
+/// Uses the rail's accepted set per KTD3/KTD4 (not `order.token_contract` exclusively),
+/// so pending orders created before this ships are payable with USDT.
 async fn verify_order_on_rail(
     client: &reqwest::Client,
     rail: &Rail,
-    order: &Order,
+    _order: &Order,
     recipient: Address,
     payer: Address,
     tx_hash: &str,
     check_chain_id: bool,
 ) -> Result<VerifyResult, anyhow::Error> {
-    let usdc = order
-        .token_contract
-        .as_deref()
-        .unwrap_or(rail.usdc.as_str());
-    let expected_token_raw = chain::token_amount_raw(order.expected_amount as u64, rail.decimals);
     crate::verifier::verify_tx(
         client,
         &rail.rpc_url,
         tx_hash,
         recipient,
         payer,
-        expected_token_raw,
-        usdc,
+        &rail.tokens,
         rail.min_confirmations,
         rail.chain_id,
         check_chain_id,
@@ -122,6 +119,7 @@ struct SubmitTxRequest {
 pub struct Order {
     pub id: String,
     pub wallet_address: String,
+    #[allow(dead_code)]
     pub expected_amount: i64,
     #[sqlx(try_from = "String")]
     pub status: OrderStatus,
@@ -141,6 +139,7 @@ pub struct Order {
     /// Payment rail chain id (Base 8453, etc.).
     pub chain_id: i64,
     /// Official USDC contract for this order's rail (denormalized at create).
+    #[allow(dead_code)]
     pub token_contract: Option<String>,
     /// Bound platform for the paid file (`linux` | `windows`, normalized lowercase).
     pub platform: String,
@@ -573,8 +572,13 @@ pub async fn submit_tx(
         crate::verifier::VerifyResult::Ok {
             paid_amount,
             block_number,
+            paid_symbol: _,
+            paid_contract: _,
         } => {
             // Audit column is micro-USD (fits i64); convert from token raw via rail decimals.
+            // U2: rail topology keeps USDC 6/6 and BNB 18/18 for both tokens, so rail.decimals
+            // matches the matched token's decimals today. U3 will convert with the matched token's
+            // decimals and persist paid identity (KTD5/KTD6).
             let paid_audit = chain::token_raw_to_product_micros(paid_amount, rail.decimals);
             let (download_token, expires_at) =
                 match record_order_paid(&state.db, &order.id, paid_audit, block_number).await {
@@ -686,6 +690,8 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
                 VerifyResult::Ok {
                     paid_amount,
                     block_number,
+                    paid_symbol: _,
+                    paid_contract: _,
                 } => {
                     let paid_audit = chain::token_raw_to_product_micros(paid_amount, rail.decimals);
                     let (download_token, expires_at) =
