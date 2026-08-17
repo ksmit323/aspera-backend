@@ -9,7 +9,7 @@ use alloy_primitives::Address;
 use reqwest::Client;
 use tracing::{info, warn};
 
-use crate::chain::{self, Rail, RailDef, RAIL_DEFS};
+use crate::chain::{self, AcceptedToken, Rail, RailDef, RAIL_DEFS};
 use crate::orders;
 
 /// Configuration loaded from environment at startup.
@@ -64,9 +64,15 @@ impl Config {
         }
 
         for r in rails.values() {
+            let tokens_str = r
+                .tokens
+                .iter()
+                .map(|t| format!("{}:{}:{}d", t.symbol, t.contract, t.decimals))
+                .collect::<Vec<_>>()
+                .join(", ");
             info!(
-                "payment rail enabled chain_id={} name={} usdc={} decimals={} min_conf={}",
-                r.chain_id, r.name, r.usdc, r.decimals, r.min_confirmations
+                "payment rail enabled chain_id={} name={} usdc={} decimals={} min_conf={} tokens=[{}]",
+                r.chain_id, r.name, r.usdc, r.decimals, r.min_confirmations, tokens_str
             );
         }
 
@@ -171,6 +177,19 @@ fn resolve_usdc(def: &RailDef) -> Option<String> {
     }
 }
 
+fn resolve_usdt(def: &RailDef) -> Option<String> {
+    if let Some(key) = def.usdt_env {
+        if let Some(u) = env_nonempty(key) {
+            return Some(u.to_lowercase());
+        }
+    }
+    if def.usdt.is_empty() {
+        None
+    } else {
+        Some(def.usdt.to_lowercase())
+    }
+}
+
 fn load_rails() -> HashMap<u64, Rail> {
     let mut map = HashMap::new();
     for def in RAIL_DEFS {
@@ -203,15 +222,47 @@ fn load_rails() -> HashMap<u64, Rail> {
             std::process::exit(1);
         }
 
+        // USDT: required for every enabled rail (KTD1); missing or invalid is fatal — same class as USDC.
+        let Some(usdt) = resolve_usdt(def) else {
+            eprintln!(
+                "Missing USDT address for enabled rail {} ({}); set {} or fix pin",
+                def.name,
+                def.chain_id,
+                def.usdt_env.unwrap_or("USDT_*")
+            );
+            std::process::exit(1);
+        };
+        if !orders::validate_wallet_address(&usdt) {
+            eprintln!(
+                "Invalid USDT address for rail {} ({}): {}",
+                def.name, def.chain_id, usdt
+            );
+            std::process::exit(1);
+        }
+
+        let tokens = vec![
+            AcceptedToken {
+                symbol: "USDC",
+                contract: usdc.clone(),
+                decimals: def.decimals,
+            },
+            AcceptedToken {
+                symbol: "USDT",
+                contract: usdt.clone(),
+                decimals: def.usdt_decimals,
+            },
+        ];
+
         map.insert(
             def.chain_id,
             Rail {
                 chain_id: def.chain_id,
                 name: def.name.to_string(),
-                usdc,
+                usdc: usdc.clone(),
                 decimals: def.decimals,
                 min_confirmations: def.min_confirmations,
                 rpc_url,
+                tokens,
             },
         );
     }
