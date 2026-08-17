@@ -164,30 +164,25 @@ fn resolve_rpc(def: &RailDef) -> Option<String> {
     None
 }
 
-fn resolve_usdc(def: &RailDef) -> Option<String> {
-    if let Some(key) = def.usdc_env {
-        if let Some(u) = env_nonempty(key) {
-            return Some(u.to_lowercase());
+fn resolve_pinned_contract(env_key: Option<&'static str>, pin: &'static str) -> Option<String> {
+    if let Some(key) = env_key {
+        if let Some(v) = env_nonempty(key) {
+            return Some(v.to_lowercase());
         }
     }
-    if def.usdc.is_empty() {
+    if pin.is_empty() {
         None
     } else {
-        Some(def.usdc.to_lowercase())
+        Some(pin.to_lowercase())
     }
 }
 
+fn resolve_usdc(def: &RailDef) -> Option<String> {
+    resolve_pinned_contract(def.usdc_env, def.usdc)
+}
+
 fn resolve_usdt(def: &RailDef) -> Option<String> {
-    if let Some(key) = def.usdt_env {
-        if let Some(u) = env_nonempty(key) {
-            return Some(u.to_lowercase());
-        }
-    }
-    if def.usdt.is_empty() {
-        None
-    } else {
-        Some(def.usdt.to_lowercase())
-    }
+    resolve_pinned_contract(def.usdt_env, def.usdt)
 }
 
 fn load_rails() -> HashMap<u64, Rail> {

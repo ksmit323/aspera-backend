@@ -177,15 +177,15 @@ impl Rail {
     /// Whether the given contract (any case) is in this rail's accepted set.
     #[allow(dead_code)]
     pub fn contains_contract(&self, contract: &str) -> bool {
-        let lc = contract.to_lowercase();
-        self.tokens.iter().any(|t| t.contract == lc)
+        self.token_by_contract(contract).is_some()
     }
 
     /// Lookup accepted token by contract (case-insensitive).
     #[allow(dead_code)]
     pub fn token_by_contract(&self, contract: &str) -> Option<&AcceptedToken> {
-        let lc = contract.to_lowercase();
-        self.tokens.iter().find(|t| t.contract == lc)
+        self.tokens
+            .iter()
+            .find(|t| t.contract.eq_ignore_ascii_case(contract))
     }
 }
 
@@ -259,18 +259,16 @@ mod tests {
                 .find(|d| d.chain_id == *chain_id)
                 .unwrap_or_else(|| panic!("missing RailDef for chain {chain_id}"));
             assert_eq!(def.name, *name, "name mismatch for chain {chain_id}");
-            assert_eq!(
-                def.usdc.to_lowercase(),
-                usdc.to_lowercase(),
+            assert!(
+                def.usdc.eq_ignore_ascii_case(usdc),
                 "USDC pin mismatch for chain {chain_id}"
             );
             assert_eq!(
                 def.decimals, *dec,
                 "USDC decimals mismatch for chain {chain_id}"
             );
-            assert_eq!(
-                def.usdt.to_lowercase(),
-                usdt.to_lowercase(),
+            assert!(
+                def.usdt.eq_ignore_ascii_case(usdt),
                 "USDT pin mismatch for chain {chain_id}"
             );
             assert_eq!(
@@ -351,15 +349,13 @@ mod tests {
     fn unofficial_address_not_in_any_rail_set() {
         let unofficial = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         for def in RAIL_DEFS {
-            assert_ne!(
-                def.usdc.to_lowercase(),
-                unofficial,
+            assert!(
+                !def.usdc.eq_ignore_ascii_case(unofficial),
                 "unofficial collides with USDC on chain {}",
                 def.chain_id
             );
-            assert_ne!(
-                def.usdt.to_lowercase(),
-                unofficial,
+            assert!(
+                !def.usdt.eq_ignore_ascii_case(unofficial),
                 "unofficial collides with USDT on chain {}",
                 def.chain_id
             );
