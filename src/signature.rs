@@ -16,67 +16,8 @@ use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 ///
 /// The signature must be a 65-byte hex string (with or without 0x prefix) encoding r || s || v.
 pub fn recover_signer(message: &str, signature_hex: &str) -> Result<Address> {
-    // Construct the EIP-191 prefixed message exactly as wallets do for personal_sign.
-    let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
-    let mut eth_signed_message = prefix.into_bytes();
-    eth_signed_message.extend_from_slice(message.as_bytes());
-
-    let digest = keccak256(&eth_signed_message);
-
-    // Decode hex signature, tolerate optional 0x/0X prefix.
-    let sig_bytes: Vec<u8> = if let Some(stripped) = signature_hex
-        .strip_prefix("0x")
-        .or_else(|| signature_hex.strip_prefix("0X"))
-    {
-        hex::decode(stripped)?
-    } else {
-        hex::decode(signature_hex)?
-    };
-
-    if sig_bytes.len() != 65 {
-        bail!(
-            "signature must be exactly 65 bytes, got {}",
-            sig_bytes.len()
-        );
-    }
-
-    let r = &sig_bytes[0..32];
-    let s = &sig_bytes[32..64];
-    let v = sig_bytes[64];
-
-    // Normalize v (recovery id). Wallets may emit 0/1 or 27/28.
-    let recovery_id = match v {
-        0 | 1 => RecoveryId::from_byte(v).expect("valid recovery id byte"),
-        27 => RecoveryId::from_byte(0).expect("valid recovery id byte"),
-        28 => RecoveryId::from_byte(1).expect("valid recovery id byte"),
-        _ => bail!("invalid recovery id (v): {}", v),
-    };
-
-    let mut raw_sig = [0u8; 64];
-    raw_sig[..32].copy_from_slice(r);
-    raw_sig[32..].copy_from_slice(s);
-
-    let signature = Signature::from_bytes((&raw_sig).into())
-        .map_err(|e| anyhow::anyhow!("invalid signature bytes: {}", e))?;
-
-    let verifying_key =
-        VerifyingKey::recover_from_prehash(digest.as_slice(), &signature, recovery_id)
-            .map_err(|e| anyhow::anyhow!("public key recovery failed: {}", e))?;
-
-    // Uncompressed pubkey is 0x04 || 32-byte-x || 32-byte-y (65 bytes total).
-    let pubkey_point = verifying_key.to_encoded_point(false);
-    let pubkey_bytes = pubkey_point.as_bytes();
-
-    if pubkey_bytes.len() != 65 || pubkey_bytes[0] != 0x04 {
-        bail!("recovered pubkey is not uncompressed 65-byte format");
-    }
-
-    // Address is keccak256(pubkey[1..])[12..32] (last 20 bytes).
-    let pubkey_hash = keccak256(&pubkey_bytes[1..]);
-    let address_bytes: [u8; 20] = pubkey_hash[12..32]
-        .try_into()
-        .expect("slice is exactly 20 bytes");
-
+    let digest = eip191_digest(message);
+    let address_bytes = recover_20_bytes(digest, signature_hex)?;
     Ok(Address::from(address_bytes))
 }
 
@@ -88,39 +29,62 @@ pub fn recover_signer(message: &str, signature_hex: &str) -> Result<Address> {
 /// public key's last-20 keccak bytes are encoded as Base58Check `T…` (version `0x41`).
 /// EIP-191 signatures and deprecated V1 (`\n32`) must not recover to the same `T…`.
 pub fn recover_tron_signer(message: &str, signature_hex: &str) -> Result<String> {
-    // TIP-191 V2 hash: keccak256("\x19TRON Signed Message:\n{len}{message}")
-    let prefix = format!("\x19TRON Signed Message:\n{}", message.len());
-    let mut tron_signed_message = prefix.into_bytes();
-    tron_signed_message.extend_from_slice(message.as_bytes());
-    let digest = keccak256(&tron_signed_message);
+    let digest = tip191_v2_digest(message);
+    let address_bytes = recover_20_bytes(digest, signature_hex)?;
+    Ok(crate::tron::tron_bytes_to_address(&address_bytes))
+}
 
-    // Decode hex signature, tolerate optional 0x/0X prefix.
-    let sig_bytes: Vec<u8> = if let Some(stripped) = signature_hex
+fn eip191_digest(message: &str) -> [u8; 32] {
+    let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
+    let mut prefixed = prefix.into_bytes();
+    prefixed.extend_from_slice(message.as_bytes());
+    *keccak256(&prefixed)
+}
+
+fn tip191_v2_digest(message: &str) -> [u8; 32] {
+    let prefix = format!("\x19TRON Signed Message:\n{}", message.len());
+    let mut prefixed = prefix.into_bytes();
+    prefixed.extend_from_slice(message.as_bytes());
+    *keccak256(&prefixed)
+}
+
+fn recover_20_bytes(digest: [u8; 32], signature_hex: &str) -> Result<[u8; 20]> {
+    let sig_bytes = decode_signature_bytes(signature_hex)?;
+    let recovery_id = recovery_id_from_v(sig_bytes[64])?;
+    let address_bytes = recover_address_bytes(&digest, &sig_bytes, recovery_id)?;
+    Ok(address_bytes)
+}
+
+fn decode_signature_bytes(signature_hex: &str) -> Result<[u8; 65]> {
+    let stripped = signature_hex
         .strip_prefix("0x")
         .or_else(|| signature_hex.strip_prefix("0X"))
-    {
-        hex::decode(stripped)?
-    } else {
-        hex::decode(signature_hex)?
-    };
-
-    if sig_bytes.len() != 65 {
-        bail!(
-            "signature must be exactly 65 bytes, got {}",
-            sig_bytes.len()
-        );
+        .unwrap_or(signature_hex);
+    let bytes = hex::decode(stripped)?;
+    if bytes.len() != 65 {
+        bail!("signature must be exactly 65 bytes, got {}", bytes.len());
     }
+    let mut out = [0u8; 65];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
 
+fn recovery_id_from_v(v: u8) -> Result<RecoveryId> {
+    match v {
+        0 | 1 => Ok(RecoveryId::from_byte(v).expect("valid recovery id byte")),
+        27 => Ok(RecoveryId::from_byte(0).expect("valid recovery id byte")),
+        28 => Ok(RecoveryId::from_byte(1).expect("valid recovery id byte")),
+        _ => bail!("invalid recovery id (v): {}", v),
+    }
+}
+
+fn recover_address_bytes(
+    digest: &[u8; 32],
+    sig_bytes: &[u8; 65],
+    recovery_id: RecoveryId,
+) -> Result<[u8; 20]> {
     let r = &sig_bytes[0..32];
     let s = &sig_bytes[32..64];
-    let v = sig_bytes[64];
-
-    let recovery_id = match v {
-        0 | 1 => RecoveryId::from_byte(v).expect("valid recovery id byte"),
-        27 => RecoveryId::from_byte(0).expect("valid recovery id byte"),
-        28 => RecoveryId::from_byte(1).expect("valid recovery id byte"),
-        _ => bail!("invalid recovery id (v): {}", v),
-    };
 
     let mut raw_sig = [0u8; 64];
     raw_sig[..32].copy_from_slice(r);
@@ -144,9 +108,7 @@ pub fn recover_tron_signer(message: &str, signature_hex: &str) -> Result<String>
     let address_bytes: [u8; 20] = pubkey_hash[12..32]
         .try_into()
         .expect("slice is exactly 20 bytes");
-
-    // Encode as Tron Base58Check `T…` (KTD3). Never lowercase.
-    Ok(crate::tron::tron_bytes_to_address(&address_bytes))
+    Ok(address_bytes)
 }
 
 #[cfg(test)]
