@@ -64,12 +64,7 @@ impl Config {
         }
 
         for r in rails.values() {
-            let tokens_str = r
-                .tokens
-                .iter()
-                .map(|t| format!("{}:{}:{}d", t.symbol, t.contract, t.decimals))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let tokens_str = format_tokens(&r.tokens);
             info!(
                 "payment rail enabled chain_id={} name={} usdc={} decimals={} min_conf={} tokens=[{}]",
                 r.chain_id, r.name, r.usdc, r.decimals, r.min_confirmations, tokens_str
@@ -86,12 +81,7 @@ impl Config {
             }
         };
         if let Some(tron) = &tron_rail {
-            let tokens_str = tron
-                .tokens
-                .iter()
-                .map(|t| format!("{}:{}:{}d", t.symbol, t.contract, t.decimals))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let tokens_str = format_tokens(&tron.tokens);
             info!(
                 "payment rail enabled chain_id={} name={} recipient={} tokens=[{}] rpc={} tron_pro_api_key={}",
                 tron.chain_id,
@@ -181,6 +171,22 @@ fn env_nonempty(key: &str) -> Option<String> {
     })
 }
 
+fn is_disabled_value(v: &str) -> bool {
+    let t = v.trim();
+    t.eq_ignore_ascii_case("0")
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("no")
+        || t.eq_ignore_ascii_case("off")
+}
+
+fn format_tokens(tokens: &[AcceptedToken]) -> String {
+    tokens
+        .iter()
+        .map(|t| format!("{}:{}:{}d", t.symbol, t.contract, t.decimals))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn resolve_rpc(def: &RailDef) -> Option<String> {
     if let Some(u) = env_nonempty(def.rpc_env) {
         return Some(u);
@@ -219,10 +225,7 @@ fn load_rails() -> HashMap<u64, Rail> {
         // Optional explicit disable: ENABLE_RAIL_BASE=0 etc.
         let enable_key = format!("ENABLE_RAIL_{}", def.name.to_uppercase().replace(' ', "_"));
         if let Ok(v) = env::var(&enable_key) {
-            if matches!(
-                v.trim().to_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            ) {
+            if is_disabled_value(&v) {
                 continue;
             }
         }
@@ -294,14 +297,7 @@ fn load_rails() -> HashMap<u64, Rail> {
 
 /// Whether Tron rail is explicitly disabled via `ENABLE_RAIL_TRON=0|false|no|off` (KTD5).
 fn is_tron_disabled() -> bool {
-    if let Ok(v) = env::var("ENABLE_RAIL_TRON") {
-        matches!(
-            v.trim().to_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    } else {
-        false
-    }
+    env::var("ENABLE_RAIL_TRON").is_ok_and(|v| is_disabled_value(&v))
 }
 
 /// Try to load the optional Tron rail from environment (KTD5).
@@ -339,7 +335,6 @@ pub(crate) fn try_build_tron_rail(
     let Some(rpc_url) = rpc_url else {
         return Ok(None);
     };
-    // Trim rpc_url already done by env_nonempty; keep verbatim
     let Some(recipient) = recipient else {
         return Ok(None);
     };
@@ -348,20 +343,27 @@ pub(crate) fn try_build_tron_rail(
         .map_err(|e| format!("Invalid RECIPIENT_WALLET_TRON '{}': {}", recipient, e))?;
 
     // USDT contract: override replaces only the T… contract (KTD3), decimals stay 6.
-    let usdt_contract = if let Some(v) = usdt_override {
-        let trimmed = v.trim().to_string();
-        if trimmed.is_empty() {
-            TRON_USDT_T_ADDR.to_string()
-        } else {
-            crate::tron::tron_address_to_bytes(&trimmed)
-                .map_err(|e| format!("Invalid USDT_TRON '{}': {}", trimmed, e))?;
-            trimmed
+    let (usdt_contract, usdt_20) = match usdt_override {
+        Some(v) => {
+            let trimmed = v.trim().to_string();
+            if trimmed.is_empty() {
+                (
+                    TRON_USDT_T_ADDR.to_string(),
+                    crate::tron::tron_address_to_bytes(TRON_USDT_T_ADDR)
+                        .expect("TRON_USDT_T_ADDR is valid"),
+                )
+            } else {
+                let bytes = crate::tron::tron_address_to_bytes(&trimmed)
+                    .map_err(|e| format!("Invalid USDT_TRON '{}': {}", trimmed, e))?;
+                (trimmed, bytes)
+            }
         }
-    } else {
-        TRON_USDT_T_ADDR.to_string()
+        None => (
+            TRON_USDT_T_ADDR.to_string(),
+            crate::tron::tron_address_to_bytes(TRON_USDT_T_ADDR)
+                .expect("TRON_USDT_T_ADDR is valid"),
+        ),
     };
-    let usdt_20 = crate::tron::tron_address_to_bytes(&usdt_contract)
-        .expect("usdt_contract was validated as T… or is the pin");
 
     let tokens = vec![AcceptedToken {
         symbol: "USDT",
@@ -373,7 +375,7 @@ pub(crate) fn try_build_tron_rail(
         chain_id: TRON_CHAIN_ID,
         name: "Tron".to_string(),
         rpc_url,
-        recipient: recipient.clone(),
+        recipient,
         recipient_bytes,
         usdt_contract,
         usdt_20,
@@ -388,9 +390,7 @@ mod tests {
     use super::*;
 
     fn tron_recipient() -> String {
-        // Official USDT address is a valid T… sample, but use a distinct recipient
-        // (also valid T…) for clarity. Use TRON_USDT_T_ADDR as known-good T…
-        // and a derived address from 20 zero bytes as second sample.
+        // Official USDT address is a known-good valid T…; reuse as recipient for tests.
         crate::tron::TRON_USDT_T_ADDR.to_string()
     }
 

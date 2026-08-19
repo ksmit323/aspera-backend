@@ -26,14 +26,13 @@ use std::path::PathBuf;
 use tracing::info;
 
 use crate::chain::Rail;
-use crate::tron::{TronRail, TRON_CHAIN_ID};
+use crate::tron::TronRail;
 
 /// Shared application state passed to all request handlers via `web::Data`.
 ///
 /// Constructed once at startup in `main`. Handlers access the DB pool,
 /// recipient details (for verification), per-rail RPC, and binary path.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) struct AppState {
     pub(crate) db: SqlitePool,
     pub(crate) recipient: String,
@@ -63,7 +62,7 @@ impl AppState {
     /// Whether `chain_id` is the Tron chain (728126428) — helper for current and future rail branching.
     #[allow(dead_code)]
     pub(crate) fn is_tron_chain(chain_id: u64) -> bool {
-        chain_id == TRON_CHAIN_ID
+        crate::tron::is_tron_chain_id(chain_id)
     }
 
     /// Lookup helper: EVM ids use the `rails` map; `728126428` uses the Tron slot (KTD1).
@@ -73,7 +72,7 @@ impl AppState {
     /// manually checking the slot.
     #[allow(dead_code)]
     pub(crate) fn tron_rail_for_chain(&self, chain_id: u64) -> Option<&TronRail> {
-        if chain_id == TRON_CHAIN_ID {
+        if crate::tron::is_tron_chain_id(chain_id) {
             self.tron_rail.as_ref()
         } else {
             None
@@ -83,7 +82,7 @@ impl AppState {
     /// Whether any rail (EVM or Tron) is enabled for `chain_id`.
     #[allow(dead_code)]
     pub(crate) fn has_rail_for_chain(&self, chain_id: u64) -> bool {
-        if chain_id == TRON_CHAIN_ID {
+        if crate::tron::is_tron_chain_id(chain_id) {
             self.tron_rail.is_some()
         } else {
             self.rails.contains_key(&chain_id)

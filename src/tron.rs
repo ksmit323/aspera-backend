@@ -22,6 +22,11 @@ use crate::chain::AcceptedToken;
 /// but create-order still binds by it.
 pub const TRON_CHAIN_ID: u64 = 728126428;
 
+/// Whether `chain_id` is the Tron chain (KTD2 / KTD1 helper).
+pub fn is_tron_chain_id(chain_id: u64) -> bool {
+    chain_id == TRON_CHAIN_ID
+}
+
 /// Official Tether USDT on Tron — product identity `T…` (verbatim, checksum-valid).
 pub const TRON_USDT_T_ADDR: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
 
