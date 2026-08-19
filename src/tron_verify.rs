@@ -13,13 +13,80 @@
 
 #![allow(dead_code)]
 
-use alloy_primitives::Address;
 use anyhow::{anyhow, bail, Result};
 use ethabi::{decode, ParamType};
 use serde::Deserialize;
 
 use crate::chain::{AcceptedToken, TRANSFER_TOPIC};
 use crate::verifier::VerifyResult;
+
+const TRON_PRO_API_KEY_HEADER: &str = "TRON-PRO-API-KEY";
+const NO_MATCH_MSG: &str = "no matching USDC transfer in tx";
+
+fn pending() -> VerifyResult {
+    VerifyResult::Pending {
+        confirmations: Some(0),
+        required: 1,
+    }
+}
+
+fn failed_no_match() -> VerifyResult {
+    VerifyResult::Failed(NO_MATCH_MSG.to_string())
+}
+
+fn failed_reverted() -> VerifyResult {
+    VerifyResult::Failed("tx reverted".to_string())
+}
+
+fn normalize_tx_hash(hash: &str) -> String {
+    if hash.starts_with("0x") || hash.starts_with("0X") {
+        hash.to_string()
+    } else {
+        format!("0x{}", hash)
+    }
+}
+
+fn decode_accepted_tokens(tokens: &[AcceptedToken]) -> Vec<(&AcceptedToken, [u8; 20])> {
+    tokens
+        .iter()
+        .filter_map(|tok| token_contract_to_20(&tok.contract).map(|b| (tok, b)))
+        .collect()
+}
+
+fn qualify_log<'a, F>(
+    address: &str,
+    topics: &[String],
+    data: &str,
+    expected_recipient: [u8; 20],
+    expected_payer: [u8; 20],
+    accepted: &'a [(&'a AcceptedToken, [u8; 20])],
+    decode_contract: F,
+) -> Option<(&'a AcceptedToken, u128)>
+where
+    F: Fn(&str) -> Result<[u8; 20], String>,
+{
+    if topics.len() != 3 {
+        return None;
+    }
+    if !topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC) {
+        return None;
+    }
+    let contract_bytes = decode_contract(address).ok()?;
+    let token = accepted.iter().find(|(_, b)| b == &contract_bytes)?.0;
+    let to = topic_to_20(&topics[2]).ok()?;
+    if to != expected_recipient {
+        return None;
+    }
+    let from = topic_to_20(&topics[1]).ok()?;
+    if from != expected_payer {
+        return None;
+    }
+    let amount = decode_transfer_amount(data)?;
+    if amount < token.expected_token_raw() {
+        return None;
+    }
+    Some((token, amount))
+}
 
 /// Verify a Tron transfer tx via JSON-RPC solidified gate (KTD6).
 ///
@@ -43,11 +110,7 @@ pub async fn verify_tron_tx(
     expected_chain_id: u64,
     check_chain_id: bool,
 ) -> Result<VerifyResult> {
-    let tx_hash = if tx_hash.starts_with("0x") || tx_hash.starts_with("0X") {
-        tx_hash.to_string()
-    } else {
-        format!("0x{}", tx_hash)
-    };
+    let tx_hash = normalize_tx_hash(tx_hash);
 
     if check_chain_id {
         if let Ok(Some(chain_hex)) = tron_rpc_call::<String>(
@@ -82,27 +145,17 @@ pub async fn verify_tron_tx(
 
     let receipt = match receipt {
         Some(r) => r,
-        None => {
-            return Ok(VerifyResult::Pending {
-                confirmations: Some(0),
-                required: 1,
-            });
-        }
+        None => return Ok(pending()),
     };
 
     let status = receipt.status.as_deref().unwrap_or("0x0");
     if status != "0x1" && status != "0x01" {
-        return Ok(VerifyResult::Failed("tx reverted".to_string()));
+        return Ok(failed_reverted());
     }
 
     let tx_block = match &receipt.block_number {
         Some(bn) => hex_to_u64(bn)?,
-        None => {
-            return Ok(VerifyResult::Pending {
-                confirmations: Some(0),
-                required: 1,
-            });
-        }
+        None => return Ok(pending()),
     };
 
     // 2. Finalized block — solidification gate (KTD6). Do not use eth_blockNumber head.
@@ -117,95 +170,39 @@ pub async fn verify_tron_tx(
 
     let finalized_num = match finalized.and_then(|b| b.number) {
         Some(n) => hex_to_u64(&n)?,
-        None => {
-            return Ok(VerifyResult::Pending {
-                confirmations: Some(0),
-                required: 1,
-            });
-        }
+        None => return Ok(pending()),
     };
 
     if tx_block > finalized_num {
-        return Ok(VerifyResult::Pending {
-            confirmations: Some(0),
-            required: 1,
-        });
+        return Ok(pending());
     }
-
-    // Solidified — 1/1 for poll progress (KTD6). Log matching does not run before this gate.
-    let solid_confirmations = Some(1u64);
-    let solid_required = 1u64;
 
     if accepted_tokens.is_empty() {
-        return Ok(VerifyResult::Failed(
-            "no matching USDC transfer in tx".to_string(),
-        ));
+        return Ok(failed_no_match());
     }
 
-    // Pre-decode accepted contracts to 20 bytes once (T… → 20, 0x hex → 20).
-    // Tron accepted set is USDT-only T… (KTD3); tolerate both forms for test helpers.
-    let mut accepted_decoded: Vec<(&AcceptedToken, [u8; 20])> = Vec::new();
-    for tok in accepted_tokens {
-        if let Some(b) = token_contract_to_20(&tok.contract) {
-            accepted_decoded.push((tok, b));
-        }
-    }
+    let accepted = decode_accepted_tokens(accepted_tokens);
 
     for log in &receipt.logs {
-        if log.topics.len() != 3 {
-            continue;
+        if let Some((token, paid_amount)) = qualify_log(
+            &log.address,
+            &log.topics,
+            &log.data,
+            expected_recipient,
+            expected_payer,
+            &accepted,
+            hex_to_20,
+        ) {
+            return Ok(VerifyResult::Ok {
+                paid_amount,
+                block_number: tx_block,
+                paid_symbol: token.symbol.to_string(),
+                paid_contract: token.contract.clone(),
+            });
         }
-        if !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC) {
-            continue;
-        }
-        let log_contract_bytes = match hex_to_20(&log.address) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        let token = match accepted_decoded
-            .iter()
-            .find(|(_, b)| b == &log_contract_bytes)
-        {
-            Some((t, _)) => *t,
-            None => continue,
-        };
-        let to = match topic_to_20(&log.topics[2]) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if to != expected_recipient {
-            continue;
-        }
-        let from = match topic_to_20(&log.topics[1]) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if from != expected_payer {
-            continue;
-        }
-        let Some(paid_amount) = decode_transfer_amount(&log.data) else {
-            continue;
-        };
-        if paid_amount < token.expected_token_raw() {
-            continue;
-        }
-        return Ok(VerifyResult::Ok {
-            paid_amount,
-            block_number: tx_block,
-            paid_symbol: token.symbol.to_string(),
-            paid_contract: token.contract.clone(),
-        });
     }
 
-    // Still solidified, but no log qualified — terminal Failed (not Pending).
-    // Keep confirmations context? Tron poll contract says solidified is 1/1,
-    // but Failed does not carry confirmations. For consistency with verifier's
-    // pattern, Failed is terminal. Caller poll will have seen 0/1 until solid,
-    // then Failed.
-    let _ = (solid_confirmations, solid_required);
-    Ok(VerifyResult::Failed(
-        "no matching USDC transfer in tx".to_string(),
-    ))
+    Ok(failed_no_match())
 }
 
 /// Walletsolidity fallback decoder (KTD6) — separate from JSON-RPC decoder.
@@ -235,7 +232,7 @@ pub async fn verify_tron_tx_walletsolidity(
         .post(walletsolidity_url)
         .json(&serde_json::json!({ "value": clean }));
     if let Some(key) = tron_pro_api_key {
-        req = req.header("TRON-PRO-API-KEY", key);
+        req = req.header(TRON_PRO_API_KEY_HEADER, key);
     }
 
     let resp = req.send().await.map_err(|e| {
@@ -259,11 +256,7 @@ pub async fn verify_tron_tx_walletsolidity(
     // for this transport in the current spec; the outer JSON-RPC path owns Pending.
     let logs = match info.log {
         Some(l) => l,
-        None => {
-            return Ok(VerifyResult::Failed(
-                "no matching USDC transfer in tx".to_string(),
-            ));
-        }
+        None => return Ok(failed_no_match()),
     };
 
     // walletsolidity blockNumber is decimal u64 if present; no finalized gate here —
@@ -273,67 +266,31 @@ pub async fn verify_tron_tx_walletsolidity(
     let block_number = info.block_number.unwrap_or(0);
 
     if accepted_tokens.is_empty() {
-        return Ok(VerifyResult::Failed(
-            "no matching USDC transfer in tx".to_string(),
-        ));
+        return Ok(failed_no_match());
     }
 
-    let mut accepted_decoded: Vec<(&AcceptedToken, [u8; 20])> = Vec::new();
-    for tok in accepted_tokens {
-        if let Some(b) = token_contract_to_20(&tok.contract) {
-            accepted_decoded.push((tok, b));
-        }
-    }
+    let accepted = decode_accepted_tokens(accepted_tokens);
 
     for log in &logs {
-        if log.topics.len() != 3 {
-            continue;
+        if let Some((token, paid_amount)) = qualify_log(
+            &log.address,
+            &log.topics,
+            &log.data,
+            expected_recipient,
+            expected_payer,
+            &accepted,
+            address_maybe_41_to_20,
+        ) {
+            return Ok(VerifyResult::Ok {
+                paid_amount,
+                block_number,
+                paid_symbol: token.symbol.to_string(),
+                paid_contract: token.contract.clone(),
+            });
         }
-        if !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC) {
-            continue;
-        }
-        let log_contract_bytes = match address_maybe_41_to_20(&log.address) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        let token = match accepted_decoded
-            .iter()
-            .find(|(_, b)| b == &log_contract_bytes)
-        {
-            Some((t, _)) => *t,
-            None => continue,
-        };
-        let to = match topic_to_20(&log.topics[2]) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if to != expected_recipient {
-            continue;
-        }
-        let from = match topic_to_20(&log.topics[1]) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if from != expected_payer {
-            continue;
-        }
-        let Some(paid_amount) = decode_transfer_amount(&log.data) else {
-            continue;
-        };
-        if paid_amount < token.expected_token_raw() {
-            continue;
-        }
-        return Ok(VerifyResult::Ok {
-            paid_amount,
-            block_number,
-            paid_symbol: token.symbol.to_string(),
-            paid_contract: token.contract.clone(),
-        });
     }
 
-    Ok(VerifyResult::Failed(
-        "no matching USDC transfer in tx".to_string(),
-    ))
+    Ok(failed_no_match())
 }
 
 // ——— JSON-RPC helpers (header-aware) ———
@@ -407,7 +364,7 @@ async fn tron_rpc_call<T: for<'de> Deserialize<'de>>(
     let mut builder = client.post(url).json(&req_body);
     if let Some(k) = api_key {
         if !k.trim().is_empty() {
-            builder = builder.header("TRON-PRO-API-KEY", k);
+            builder = builder.header(TRON_PRO_API_KEY_HEADER, k);
         }
     }
 
@@ -473,12 +430,6 @@ fn topic_to_20(topic: &str) -> Result<[u8; 20]> {
     let mut out = [0u8; 20];
     out.copy_from_slice(&bytes[12..32]);
     Ok(out)
-}
-
-/// Same as topic_to_address but returning raw bytes for Tron wire compare.
-fn _topic_to_address_as_bytes(topic: &str) -> Result<Address> {
-    let b = topic_to_20(topic)?;
-    Ok(Address::from(b))
 }
 
 fn decode_transfer_amount(data: &str) -> Option<u128> {
