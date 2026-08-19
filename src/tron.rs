@@ -57,8 +57,42 @@ pub fn validate_tron_address(addr: &str) -> bool {
 /// Errors on `0x` hex, bad Base58, wrong length, bad checksum, or non-`0x41` version.
 /// The input is not lowercased — a lowercased `T…` fails checksum by design.
 pub fn tron_address_to_bytes(addr: &str) -> Result<[u8; 20], String> {
-    // Reject EVM hex early with a clear path, but any non-Base58 will also be caught
-    // by the Base58 decoder + checksum checks below.
+    let payload = decode_tron_payload(addr)?;
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&payload[1..]);
+    Ok(out)
+}
+
+/// Encode 20-byte wire bytes to a checksum-valid `T…` Tron address.
+///
+/// The inverse of `tron_address_to_bytes`. Never lowercases.
+pub fn tron_bytes_to_address(bytes: &[u8; 20]) -> String {
+    let mut payload = [0u8; 21];
+    payload[0] = 0x41;
+    payload[1..].copy_from_slice(bytes);
+    let checksum = checksum_of(&payload);
+    let mut full = [0u8; 25];
+    full[..21].copy_from_slice(&payload);
+    full[21..].copy_from_slice(&checksum);
+    bs58::encode(full)
+        .with_alphabet(bs58::Alphabet::BITCOIN)
+        .into_string()
+}
+
+/// Convert a `T…` address to `0x`-prefixed 40-hex (lowercase) wire string.
+/// Convenience for JSON-RPC log comparisons where a hex string is needed.
+pub fn tron_address_to_hex(addr: &str) -> Result<String, String> {
+    let bytes = tron_address_to_bytes(addr)?;
+    Ok(format!("0x{}", hex::encode(bytes)))
+}
+
+/// Decode a `T…` address to 21-byte payload (`0x41` + 20). Lower-level; prefer
+/// `tron_address_to_bytes` when the 20-byte wire form is needed.
+pub fn decode_tron_address(addr: &str) -> Result<[u8; 21], String> {
+    decode_tron_payload(addr)
+}
+
+fn decode_tron_payload(addr: &str) -> Result<[u8; 21], String> {
     if addr.starts_with("0x") || addr.starts_with("0X") {
         return Err("not a Tron Base58Check address: starts with 0x".to_string());
     }
@@ -87,65 +121,13 @@ pub fn tron_address_to_bytes(addr: &str) -> Result<[u8; 20], String> {
         return Err("invalid Tron address checksum".to_string());
     }
 
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&payload[1..21]);
-    Ok(out)
-}
-
-/// Encode 20-byte wire bytes to a checksum-valid `T…` Tron address.
-///
-/// The inverse of `tron_address_to_bytes`. Never lowercases.
-pub fn tron_bytes_to_address(bytes: &[u8; 20]) -> String {
-    let mut payload = [0u8; 21];
-    payload[0] = 0x41;
-    payload[1..].copy_from_slice(bytes);
-    let checksum = checksum_of(&payload);
-    let mut full = Vec::with_capacity(25);
-    full.extend_from_slice(&payload);
-    full.extend_from_slice(&checksum);
-    bs58::encode(full)
-        .with_alphabet(bs58::Alphabet::BITCOIN)
-        .into_string()
-}
-
-/// Convert a `T…` address to `0x`-prefixed 40-hex (lowercase) wire string.
-/// Convenience for JSON-RPC log comparisons where a hex string is needed.
-#[allow(dead_code)]
-pub fn tron_address_to_hex(addr: &str) -> Result<String, String> {
-    let bytes = tron_address_to_bytes(addr)?;
-    Ok(format!("0x{}", hex::encode(bytes)))
-}
-
-/// Decode a `T…` address to 21-byte payload (`0x41` + 20). Lower-level; prefer
-/// `tron_address_to_bytes` when the 20-byte wire form is needed.
-#[allow(dead_code)]
-pub fn decode_tron_address(addr: &str) -> Result<[u8; 21], String> {
-    if addr.starts_with("0x") || addr.starts_with("0X") {
-        return Err("not a Tron Base58Check address: starts with 0x".to_string());
-    }
-    let decoded = bs58::decode(addr)
-        .with_alphabet(bs58::Alphabet::BITCOIN)
-        .into_vec()
-        .map_err(|e| format!("base58 decode failed: {e}"))?;
-    if decoded.len() != 25 {
-        return Err(format!("invalid length {}", decoded.len()));
-    }
-    let (payload, checksum) = decoded.split_at(21);
-    if payload[0] != 0x41 {
-        return Err(format!("invalid version 0x{:02x}", payload[0]));
-    }
-    let expected = checksum_of(payload);
-    if checksum != expected {
-        return Err("invalid checksum".to_string());
-    }
     let mut out = [0u8; 21];
     out.copy_from_slice(payload);
     Ok(out)
 }
 
 fn checksum_of(payload: &[u8]) -> [u8; 4] {
-    let first = Sha256::digest(payload);
-    let second = Sha256::digest(first);
+    let second = Sha256::digest(Sha256::digest(payload));
     let mut out = [0u8; 4];
     out.copy_from_slice(&second[0..4]);
     out
