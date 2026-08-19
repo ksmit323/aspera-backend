@@ -17,6 +17,7 @@ mod orders;
 mod server;
 mod signature;
 mod tron;
+mod tron_verify;
 mod verifier;
 
 use alloy_primitives::Address;
