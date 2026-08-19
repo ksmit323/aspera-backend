@@ -46,9 +46,16 @@ async fn verify_order_on_rail(
 }
 
 /// `GET /api/rails` — enabled payment rails for the frontend shortlist.
+///
+/// Each rail advertises `kind` / `address_format` / `signing` so the next
+/// frontend can branch on `kind` rather than `chain_id` (KTD2). EVM rails
+/// are `kind=evm`, `address_format=evm_hex`, `signing=eip191`; Tron is
+/// `kind=tron`, `address_format=t_base58`, `signing=tip191` (KTD2). Tron is
+/// appended last when the slot is enabled (EVM preference order is preserved)
+/// and its `tokens` is USDT-only as `T…` (KTD3).
 #[get("/api/rails")]
 pub async fn list_rails(state: web::Data<AppState>) -> impl Responder {
-    let mut rails: Vec<_> = state
+    let mut rails: Vec<serde_json::Value> = state
         .rails
         .values()
         .map(|r| {
@@ -56,6 +63,9 @@ pub async fn list_rails(state: web::Data<AppState>) -> impl Responder {
                 "chain_id": r.chain_id,
                 "name": r.name,
                 "tokens": rail_tokens_json(r),
+                "kind": "evm",
+                "address_format": "evm_hex",
+                "signing": "eip191",
             })
         })
         .collect();
@@ -67,6 +77,16 @@ pub async fn list_rails(state: web::Data<AppState>) -> impl Responder {
             .position(|&c| c == id)
             .unwrap_or(99)
     });
+    if let Some(tron) = &state.tron_rail {
+        rails.push(serde_json::json!({
+            "chain_id": tron.chain_id,
+            "name": tron.name,
+            "tokens": tron.tokens.iter().map(token_json).collect::<Vec<_>>(),
+            "kind": "tron",
+            "address_format": "t_base58",
+            "signing": "tip191",
+        }));
+    }
     HttpResponse::Ok().json(serde_json::json!({ "rails": rails }))
 }
 
@@ -84,6 +104,7 @@ pub struct CreateOrderRequest {
 
 /// Successful response for order creation (201).
 /// Contains everything the buyer needs to construct and sign the stable transfer (KTD2).
+/// `kind` / `address_format` / `signing` let the next frontend branch on Tron vs EVM (KTD2).
 #[derive(Serialize)]
 pub struct CreateOrderResponse {
     order_id: String,
@@ -100,6 +121,9 @@ pub struct CreateOrderResponse {
     sign_message: String,
     platform: String,
     tokens: Vec<serde_json::Value>,
+    kind: String,
+    address_format: String,
+    signing: String,
 }
 
 #[derive(Deserialize)]
@@ -311,23 +335,43 @@ pub async fn create_order(
     body: web::Json<CreateOrderRequest>,
     state: web::Data<AppState>,
 ) -> impl Responder {
-    let wallet = &body.wallet_address;
-
-    if !validate_wallet_address(wallet) {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": "invalid_wallet_address",
-            "message": "wallet_address must be 0x followed by exactly 40 hex characters"
-        }));
+    let is_tron_create = crate::tron::is_tron_chain_id(body.chain_id);
+    // Tron path validates T… checksum (never lowercases); EVM path validates 0x hex.
+    if is_tron_create {
+        if !crate::tron::validate_tron_address(&body.wallet_address) {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "error": "invalid_wallet_address",
+                "message": "wallet_address must be a valid Tron Base58Check T address"
+            }));
+        }
+        if state.tron_rail_for_chain(body.chain_id).is_none() {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "error": "unsupported_chain",
+                "message": "chain_id is not an enabled payment rail"
+            }));
+        }
+    } else {
+        if !validate_wallet_address(&body.wallet_address) {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "error": "invalid_wallet_address",
+                "message": "wallet_address must be 0x followed by exactly 40 hex characters"
+            }));
+        }
+        let Some(_rail) = state.rail(body.chain_id) else {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "error": "unsupported_chain",
+                "message": "chain_id is not an enabled payment rail"
+            }));
+        };
     }
 
-    let Some(rail) = state.rail(body.chain_id) else {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": "unsupported_chain",
-            "message": "chain_id is not an enabled payment rail"
-        }));
+    // For Tron keep verbatim T… (case-sensitive, never lowercased — KTD3); for EVM lowercase 0x.
+    let is_tron_wallet = crate::tron::is_tron_chain_id(body.chain_id);
+    let wallet_address = if is_tron_wallet {
+        body.wallet_address.clone()
+    } else {
+        body.wallet_address.to_lowercase()
     };
-
-    let wallet_address = wallet.to_lowercase();
     let id = uuid::Uuid::new_v4().to_string();
     let expected_amount: i64 = chain::EXPECTED_AMOUNT_MICROS as i64;
 
@@ -359,10 +403,51 @@ pub async fn create_order(
             "message": "Windows build is not configured on this server"
         }));
     }
+    let is_tron = crate::tron::is_tron_chain_id(body.chain_id);
+    let (
+        token_contract,
+        chain_id_persist,
+        recipient,
+        kind,
+        address_format,
+        signing,
+        tokens_for_response,
+        decimals,
+        amount_raw,
+    ) = if is_tron {
+        let tron = state
+            .tron_rail_for_chain(body.chain_id)
+            .expect("tron existence checked above");
+        (
+            tron.usdt_contract.clone(),
+            tron.chain_id as i64,
+            tron.recipient.clone(),
+            "tron".to_string(),
+            "t_base58".to_string(),
+            "tip191".to_string(),
+            tron.tokens.iter().map(token_json).collect::<Vec<_>>(),
+            tron.decimals,
+            tron.tokens[0].expected_token_raw_str(),
+        )
+    } else {
+        let rail = state
+            .rail(body.chain_id)
+            .expect("rail existence checked above");
+        (
+            rail.usdc.clone(),
+            rail.chain_id as i64,
+            state.recipient.clone(),
+            "evm".to_string(),
+            "evm_hex".to_string(),
+            "eip191".to_string(),
+            rail_tokens_json(rail),
+            rail.decimals,
+            rail.expected_token_raw_str(),
+        )
+    };
     let created_at = chrono::Utc::now().timestamp();
     let sign_message = format!("aspera order {}", id);
-    let token_contract = rail.usdc.clone();
-    let chain_id = rail.chain_id as i64;
+    let chain_id = chain_id_persist;
 
     let insert_result = sqlx::query(
         r#"
@@ -396,16 +481,19 @@ pub async fn create_order(
 
     let response = CreateOrderResponse {
         order_id: id,
-        recipient: state.recipient.clone(),
+        recipient,
         token_contract,
-        chain_id: rail.chain_id,
+        chain_id: body.chain_id,
         amount_micros: expected_amount,
-        amount_raw: rail.expected_token_raw_str(),
-        decimals: rail.decimals,
+        amount_raw,
+        decimals,
         amount_display: chain::EXPECTED_AMOUNT_DISPLAY.to_string(),
         sign_message,
         platform,
-        tokens: rail_tokens_json(rail),
+        tokens: tokens_for_response,
+        kind,
+        address_format,
+        signing,
     };
 
     HttpResponse::Created().json(response)
@@ -457,31 +545,52 @@ pub async fn submit_tx(
     }
 
     let sign_message = format!("aspera order {}", order.id);
-    let recovered = match crate::signature::recover_signer(&sign_message, &body.signature) {
-        Ok(addr) => addr,
-        Err(_) => {
+    let is_tron_order = crate::tron::is_tron_chain_id(order.chain_id as u64);
+    if is_tron_order {
+        let recovered = match crate::signature::recover_tron_signer(&sign_message, &body.signature)
+        {
+            Ok(addr) => addr,
+            Err(_) => {
+                return HttpResponse::Unauthorized().json(serde_json::json!({
+                    "error": "invalid_signature",
+                    "message": "signature recovery failed"
+                }));
+            }
+        };
+        // Tron product identity is verbatim T… (case-sensitive checksum) — never lowercased (KTD3)
+        if recovered != order.wallet_address {
             return HttpResponse::Unauthorized().json(serde_json::json!({
-                "error": "invalid_signature",
-                "message": "signature recovery failed"
+                "error": "signature_mismatch",
+                "message": "recovered signer does not match order wallet_address"
             }));
         }
-    };
+    } else {
+        let recovered = match crate::signature::recover_signer(&sign_message, &body.signature) {
+            Ok(addr) => addr,
+            Err(_) => {
+                return HttpResponse::Unauthorized().json(serde_json::json!({
+                    "error": "invalid_signature",
+                    "message": "signature recovery failed"
+                }));
+            }
+        };
 
-    let wallet_addr: Address = match order.wallet_address.parse() {
-        Ok(a) => a,
-        Err(_) => {
-            return HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": "internal_error",
-                "message": "corrupt wallet address in order"
+        let wallet_addr: Address = match order.wallet_address.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "error": "internal_error",
+                    "message": "corrupt wallet address in order"
+                }));
+            }
+        };
+
+        if recovered != wallet_addr {
+            return HttpResponse::Unauthorized().json(serde_json::json!({
+                "error": "signature_mismatch",
+                "message": "recovered signer does not match order wallet_address"
             }));
         }
-    };
-
-    if recovered != wallet_addr {
-        return HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": "signature_mismatch",
-            "message": "recovered signer does not match order wallet_address"
-        }));
     }
 
     info!("signature verified id={}", order.id);
@@ -491,12 +600,22 @@ pub async fn submit_tx(
     info!("submit-tx received id={} tx_hash={}", order_id, tx_hash);
 
     // 3. Resolve rail *before* CAS so a disabled rail never burns a tx_hash.
-    let Some(rail) = state.rail(order.chain_id as u64) else {
-        return HttpResponse::ServiceUnavailable().json(serde_json::json!({
-            "error": "rail_unavailable",
-            "message": "payment network for this order is not enabled; contact support if you already paid"
-        }));
-    };
+    // Tron uses its own slot and verify path (KTD1, KTD6); EVM uses the rails map.
+    if is_tron_order {
+        if state.tron_rail_for_chain(order.chain_id as u64).is_none() {
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                "error": "rail_unavailable",
+                "message": "payment network for this order is not enabled; contact support if you already paid"
+            }));
+        }
+    } else {
+        let Some(_rail_check) = state.rail(order.chain_id as u64) else {
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                "error": "rail_unavailable",
+                "message": "payment network for this order is not enabled; contact support if you already paid"
+            }));
+        };
+    }
 
     // 4. CAS to submitted (UNIQUE on tx_hash + status guard gives 409 on replay)
     let cas_result =
@@ -538,30 +657,74 @@ pub async fn submit_tx(
     }
 
     // 5. Inline verify on the order's rail (check_chain_id on submit only).
-    let client = state.http_client.clone();
-    let recipient_addr = state.recipient_address;
-
-    let verify_result = match verify_order_on_rail(
-        &client,
-        rail,
-        recipient_addr,
-        wallet_addr,
-        &tx_hash,
-        true,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            // RPC errors must not mark the order failed (retryable via poll)
-            error!(
-                "verifier error for order {} tx {}: {}",
-                order.id, tx_hash, e
-            );
-            return HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                "error": "rpc_error",
-                "message": "temporary failure verifying transaction"
-            }));
+    // Tron: solidified Transfer-log via Tron JSON-RPC (KTD6); EVM: head confirmations.
+    let verify_result = if is_tron_order {
+        let tron = state
+            .tron_rail_for_chain(order.chain_id as u64)
+            .expect("tron existence checked before CAS");
+        let payer_bytes = match crate::tron::tron_address_to_bytes(&order.wallet_address) {
+            Ok(b) => b,
+            Err(_) => {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "error": "internal_error",
+                    "message": "corrupt wallet address in order"
+                }));
+            }
+        };
+        let client = state.http_client.clone();
+        match crate::tron_verify::verify_tron_tx(
+            &client,
+            &tron.rpc_url,
+            tron.tron_pro_api_key.as_deref(),
+            &tx_hash,
+            tron.recipient_bytes,
+            payer_bytes,
+            &tron.tokens,
+            tron.chain_id,
+            true,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                error!(
+                    "verifier error for order {} tx {}: {}",
+                    order.id, tx_hash, e
+                );
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                    "error": "rpc_error",
+                    "message": "temporary failure verifying transaction"
+                }));
+            }
+        }
+    } else {
+        let rail = state
+            .rail(order.chain_id as u64)
+            .expect("rail existence checked before CAS");
+        let recipient_addr = state.recipient_address;
+        let wallet_addr: Address = match order.wallet_address.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "error": "internal_error",
+                    "message": "corrupt wallet address in order"
+                }));
+            }
+        };
+        let client = state.http_client.clone();
+        match verify_order_on_rail(&client, rail, recipient_addr, wallet_addr, &tx_hash, true).await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                error!(
+                    "verifier error for order {} tx {}: {}",
+                    order.id, tx_hash, e
+                );
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                    "error": "rpc_error",
+                    "message": "temporary failure verifying transaction"
+                }));
+            }
         }
     };
 
@@ -600,7 +763,23 @@ pub async fn submit_tx(
             paid_symbol,
             paid_contract,
         } => {
-            let paid_audit = paid_micros(rail, &paid_contract, paid_amount);
+            let paid_audit = if is_tron_order {
+                let tron = state
+                    .tron_rail_for_chain(order.chain_id as u64)
+                    .expect("tron existence checked");
+                let decimals = tron
+                    .tokens
+                    .iter()
+                    .find(|t| t.contract == paid_contract)
+                    .map(|t| t.decimals)
+                    .unwrap_or(tron.decimals);
+                chain::token_raw_to_product_micros(paid_amount, decimals)
+            } else {
+                let rail = state
+                    .rail(order.chain_id as u64)
+                    .expect("rail existence checked");
+                paid_micros(rail, &paid_contract, paid_amount)
+            };
             let (download_token, expires_at) = match record_order_paid(
                 &state.db,
                 &order.id,
@@ -661,110 +840,220 @@ pub async fn get_order(path: web::Path<String>, state: web::Data<AppState>) -> i
     };
 
     if order.status == OrderStatus::Submitted {
-        // Re-verify on poll on the order's bound rail.
-        let client = state.http_client.clone();
-        let recipient_addr = state.recipient_address;
-        let payer_addr = match order.wallet_address.parse::<Address>() {
-            Ok(a) => a,
-            Err(_) => {
-                return HttpResponse::InternalServerError().json(serde_json::json!({
-                    "error": "internal_error",
-                    "message": "corrupt wallet address in order"
-                }));
-            }
-        };
-
-        let Some(rail) = state.rail(order.chain_id as u64) else {
-            // Rail disabled after payment: do not leave forever-submitted with no path.
-            // Permanent operational failure (not a transient RPC blip).
-            let reason = format!(
-                "payment network chain_id={} is not enabled; contact support with order id",
-                order.chain_id
-            );
-            if let Err(resp) = record_order_failed(&state.db, &order.id, reason.clone()).await {
-                return resp;
-            }
-            order.status = OrderStatus::Failed;
-            order.failure_reason = Some(reason);
-            return HttpResponse::Ok().json(order_status_json(&order));
-        };
-
-        let mut progress: Option<(Option<u64>, u64)> = None;
-        match verify_order_on_rail(
-            &client,
-            rail,
-            recipient_addr,
-            payer_addr,
-            order.tx_hash.as_deref().unwrap_or(""),
-            false,
-        )
-        .await
-        {
-            Ok(v) => match v {
-                VerifyResult::Pending {
-                    confirmations,
-                    required,
-                } => {
-                    progress = Some((confirmations, required));
-                }
-                VerifyResult::Failed(reason) => {
-                    // Business failure only (reverted, underpay, wrong payer, etc.).
-                    if let Err(resp) =
-                        record_order_failed(&state.db, &order.id, reason.clone()).await
-                    {
-                        return resp;
-                    }
-                    order.status = OrderStatus::Failed;
-                    order.failure_reason = Some(reason);
-                }
-                VerifyResult::Ok {
-                    paid_amount,
-                    block_number,
-                    paid_symbol,
-                    paid_contract,
-                } => {
-                    let paid_audit = paid_micros(rail, &paid_contract, paid_amount);
-                    let (download_token, expires_at) = match record_order_paid(
-                        &state.db,
-                        &order.id,
-                        paid_audit,
-                        block_number,
-                        &paid_symbol,
-                        &paid_contract,
-                    )
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(resp) => return resp,
-                    };
-
-                    order.status = OrderStatus::Paid;
-                    order.paid_amount = Some(paid_audit);
-                    order.block_number = Some(
-                        i64::try_from(block_number).expect("record_order_paid validated this"),
-                    );
-                    order.download_token = Some(download_token);
-                    order.token_expires_at = Some(expires_at);
-                    order.paid_at = Some(chrono::Utc::now().timestamp());
-                    order.paid_token_symbol = Some(paid_symbol.clone());
-                    order.paid_token_contract = Some(paid_contract.clone());
-                    info!(
-                        "order paid (poll) id={} paid_token={} paid_token_raw={} paid_micros={} block_number={}",
-                        order.id, paid_symbol, paid_amount, paid_audit, block_number
-                    );
-                }
-            },
-            Err(e) => {
-                // Transient RPC / transport errors: stay submitted so the next poll can retry.
-                // Never burn a paid tx as Failed here (submit path already treats RPC as retryable).
-                error!(
-                    "verifier transport error on poll id={} tx={:?}: {}",
-                    order.id, order.tx_hash, e
+        let is_tron_poll = crate::tron::is_tron_chain_id(order.chain_id as u64);
+        if is_tron_poll {
+            // Tron poll: solidified verify via Tron JSON-RPC (KTD6), same Transfer matcher (R3).
+            let tron_opt = state.tron_rail_for_chain(order.chain_id as u64);
+            let Some(tron) = tron_opt else {
+                let reason = format!(
+                    "payment network chain_id={} is not enabled; contact support with order id",
+                    order.chain_id
                 );
-            }
-        }
+                if let Err(resp) = record_order_failed(&state.db, &order.id, reason.clone()).await {
+                    return resp;
+                }
+                order.status = OrderStatus::Failed;
+                order.failure_reason = Some(reason);
+                return HttpResponse::Ok().json(order_status_json(&order));
+            };
+            let payer_bytes = match crate::tron::tron_address_to_bytes(&order.wallet_address) {
+                Ok(b) => b,
+                Err(_) => {
+                    return HttpResponse::InternalServerError().json(serde_json::json!({
+                        "error": "internal_error",
+                        "message": "corrupt wallet address in order"
+                    }));
+                }
+            };
+            let client = state.http_client.clone();
+            let mut progress: Option<(Option<u64>, u64)> = None;
+            match crate::tron_verify::verify_tron_tx(
+                &client,
+                &tron.rpc_url,
+                tron.tron_pro_api_key.as_deref(),
+                order.tx_hash.as_deref().unwrap_or(""),
+                tron.recipient_bytes,
+                payer_bytes,
+                &tron.tokens,
+                tron.chain_id,
+                false,
+            )
+            .await
+            {
+                Ok(v) => match v {
+                    VerifyResult::Pending {
+                        confirmations,
+                        required,
+                    } => {
+                        progress = Some((confirmations, required));
+                    }
+                    VerifyResult::Failed(reason) => {
+                        if let Err(resp) =
+                            record_order_failed(&state.db, &order.id, reason.clone()).await
+                        {
+                            return resp;
+                        }
+                        order.status = OrderStatus::Failed;
+                        order.failure_reason = Some(reason);
+                    }
+                    VerifyResult::Ok {
+                        paid_amount,
+                        block_number,
+                        paid_symbol,
+                        paid_contract,
+                    } => {
+                        let decimals = tron
+                            .tokens
+                            .iter()
+                            .find(|t| t.contract == paid_contract)
+                            .map(|t| t.decimals)
+                            .unwrap_or(tron.decimals);
+                        let paid_audit = chain::token_raw_to_product_micros(paid_amount, decimals);
+                        let (download_token, expires_at) = match record_order_paid(
+                            &state.db,
+                            &order.id,
+                            paid_audit,
+                            block_number,
+                            &paid_symbol,
+                            &paid_contract,
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(resp) => return resp,
+                        };
 
-        return HttpResponse::Ok().json(order_status_json_with_progress(&order, progress));
+                        order.status = OrderStatus::Paid;
+                        order.paid_amount = Some(paid_audit);
+                        order.block_number = Some(
+                            i64::try_from(block_number).expect("record_order_paid validated this"),
+                        );
+                        order.download_token = Some(download_token);
+                        order.token_expires_at = Some(expires_at);
+                        order.paid_at = Some(chrono::Utc::now().timestamp());
+                        order.paid_token_symbol = Some(paid_symbol.clone());
+                        order.paid_token_contract = Some(paid_contract.clone());
+                        info!(
+                            "order paid (poll) id={} paid_token={} paid_token_raw={} paid_micros={} block_number={}",
+                            order.id, paid_symbol, paid_amount, paid_audit, block_number
+                        );
+                    }
+                },
+                Err(e) => {
+                    error!(
+                        "verifier transport error on poll id={} tx={:?}: {}",
+                        order.id, order.tx_hash, e
+                    );
+                }
+            }
+
+            return HttpResponse::Ok().json(order_status_json_with_progress(&order, progress));
+        } else {
+            // EVM poll: existing head-confirmation path, unchanged (R12, R13).
+            let client = state.http_client.clone();
+            let recipient_addr = state.recipient_address;
+            let payer_addr = match order.wallet_address.parse::<Address>() {
+                Ok(a) => a,
+                Err(_) => {
+                    return HttpResponse::InternalServerError().json(serde_json::json!({
+                        "error": "internal_error",
+                        "message": "corrupt wallet address in order"
+                    }));
+                }
+            };
+
+            let Some(rail) = state.rail(order.chain_id as u64) else {
+                // Rail disabled after payment: do not leave forever-submitted with no path.
+                // Permanent operational failure (not a transient RPC blip).
+                let reason = format!(
+                    "payment network chain_id={} is not enabled; contact support with order id",
+                    order.chain_id
+                );
+                if let Err(resp) = record_order_failed(&state.db, &order.id, reason.clone()).await {
+                    return resp;
+                }
+                order.status = OrderStatus::Failed;
+                order.failure_reason = Some(reason);
+                return HttpResponse::Ok().json(order_status_json(&order));
+            };
+
+            let mut progress: Option<(Option<u64>, u64)> = None;
+            match verify_order_on_rail(
+                &client,
+                rail,
+                recipient_addr,
+                payer_addr,
+                order.tx_hash.as_deref().unwrap_or(""),
+                false,
+            )
+            .await
+            {
+                Ok(v) => match v {
+                    VerifyResult::Pending {
+                        confirmations,
+                        required,
+                    } => {
+                        progress = Some((confirmations, required));
+                    }
+                    VerifyResult::Failed(reason) => {
+                        // Business failure only (reverted, underpay, wrong payer, etc.).
+                        if let Err(resp) =
+                            record_order_failed(&state.db, &order.id, reason.clone()).await
+                        {
+                            return resp;
+                        }
+                        order.status = OrderStatus::Failed;
+                        order.failure_reason = Some(reason);
+                    }
+                    VerifyResult::Ok {
+                        paid_amount,
+                        block_number,
+                        paid_symbol,
+                        paid_contract,
+                    } => {
+                        let paid_audit = paid_micros(rail, &paid_contract, paid_amount);
+                        let (download_token, expires_at) = match record_order_paid(
+                            &state.db,
+                            &order.id,
+                            paid_audit,
+                            block_number,
+                            &paid_symbol,
+                            &paid_contract,
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(resp) => return resp,
+                        };
+
+                        order.status = OrderStatus::Paid;
+                        order.paid_amount = Some(paid_audit);
+                        order.block_number = Some(
+                            i64::try_from(block_number).expect("record_order_paid validated this"),
+                        );
+                        order.download_token = Some(download_token);
+                        order.token_expires_at = Some(expires_at);
+                        order.paid_at = Some(chrono::Utc::now().timestamp());
+                        order.paid_token_symbol = Some(paid_symbol.clone());
+                        order.paid_token_contract = Some(paid_contract.clone());
+                        info!(
+                            "order paid (poll) id={} paid_token={} paid_token_raw={} paid_micros={} block_number={}",
+                            order.id, paid_symbol, paid_amount, paid_audit, block_number
+                        );
+                    }
+                },
+                Err(e) => {
+                    // Transient RPC / transport errors: stay submitted so the next poll can retry.
+                    // Never burn a paid tx as Failed here (submit path already treats RPC as retryable).
+                    error!(
+                        "verifier transport error on poll id={} tx={:?}: {}",
+                        order.id, order.tx_hash, e
+                    );
+                }
+            }
+
+            return HttpResponse::Ok().json(order_status_json_with_progress(&order, progress));
+        }
     }
 
     HttpResponse::Ok().json(order_status_json(&order))

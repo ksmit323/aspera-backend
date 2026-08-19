@@ -1,13 +1,14 @@
 # Aspera Backend
 
-A production-grade Rust backend service that enables secure, on-demand USDC/USDT payments on Base, Ethereum, Arbitrum, and BNB Chain for one-time purchases of the Aspera desktop application.
+A production-grade Rust backend service that enables secure, on-demand USDC/USDT payments on Base, Ethereum, Arbitrum, and BNB Chain — plus an optional **Tron** rail with official Tether USDT (`TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`, `T…` Base58Check, TIP-191 `signMessageV2`) — for one-time purchases of the Aspera desktop application.
 
-Buyers create an order, send official USDC or official USDT directly on-chain to a recipient wallet, prove control of the sending address via an EIP-191 signature, and receive a short-lived, limited-use download token. The service performs real-time on-chain verification without relying on background indexers or third-party payment processors. Each enabled rail (Base, Ethereum, Arbitrum, BNB Chain) accepts both official stables as an accepted set (50 whole tokens of either asset pays the $50 order); the backend advertises the set and records which token arrived. The existing USDC create/rails fields remain backward compatible.
+Buyers create an order, send official USDC or official USDT directly on-chain to a recipient wallet, prove control of the sending address via an EIP-191 signature (Tron orders use TIP-191 `signMessageV2` to a `T…` address and a separately configured Tron recipient), and receive a short-lived, limited-use download token. The service performs real-time on-chain verification without relying on background indexers or third-party payment processors. Each enabled EVM rail (Base, Ethereum, Arbitrum, BNB Chain) accepts both official stables as an accepted set (50 whole tokens of either asset pays the $50 order); the optional Tron rail is USDT-only (50 official USDT, 6 decimals, `50_000_000` raw) and pays only when the Transfer is **solidified** (`eth_getTransactionReceipt` + `eth_getBlockByNumber("finalized")`, `tx_block <= finalized`), not head confirmations. The backend advertises each rail with `kind` / `address_format` / `signing` so frontends branch on `kind` (`evm` vs `tron`) not chain id, and each rail's `tokens` lists the official contracts with decimals and the $50 raw amount. The existing USDC create/rails fields remain backward compatible.
 
 ## Features
 
-- **Direct on-chain verification** — No indexer or webhook dependency. Buyers submit a transaction hash and signature; the backend verifies the payment in real time using two RPC calls and ERC-20 `Transfer` log decoding.
-- **Front-run protection** — Every payment submission requires a valid EIP-191 `personal_sign` over a unique message containing the order ID.
+- **Direct on-chain verification** — No indexer or webhook dependency. Buyers submit a transaction hash and signature; the backend verifies the payment in real time using two RPC calls and ERC-20 `Transfer` log decoding. Tron uses `eth_getTransactionReceipt` + `eth_getBlockByNumber("finalized")` (solidified) instead of head confirmations.
+- **Front-run protection** — Every payment submission requires a valid EIP-191 `personal_sign` over a unique message containing the order ID. Tron orders require TIP-191 V2 (`signMessageV2`, `\\x19TRON Signed Message:\\n`) recovered to a `T…` Base58Check address — EIP-191 does not satisfy a Tron order.
+- **Tron rail (optional)** — Official Tether USDT on Tron (`TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`, 6 decimals, `T…` addresses, separate Tron recipient, USDT-only `tokens`, `kind=tron` / `address_format=t_base58` / `signing=tip191`).
 - **One-time download tokens** — Tokens are single-use per download (capped at 3 attempts) with a 24-hour expiry. Tokens are issued only after successful on-chain confirmation.
 - **Atomic delivery** — File serving and download-count increment happen atomically to prevent race conditions or over-delivery.
 - **SQLite with WAL** — Reliable embedded database with write-ahead logging, normal synchronous mode, and busy timeout for concurrent access.
@@ -80,6 +81,12 @@ cp .env.example .env
 DATABASE_URL=sqlite:./aspera.db
 RPC_URL=https://mainnet.base.org          # or your Alchemy/Base RPC
 RECIPIENT_WALLET=0xYourPersonalWallet     # must be valid 0x address
+# Tron (optional — enable only when RPC + T… recipient are set; USDT-only, solidified)
+# RPC_URL_TRON=https://api.trongrid.io/jsonrpc
+# RECIPIENT_WALLET_TRON=TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  # checksum-valid T… (never lowercased)
+# ENABLE_RAIL_TRON=1   # set 0|false|no|off to disable even when RPC is set
+# USDT_TRON=TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t  # optional override, must be T… (decimals stay 6)
+# TRON_PRO_API_KEY=your-tron-api-key  # optional, sent as TRON-PRO-API-KEY header
 BINARY_PATH_LINUX=./aspera-product-linux.tar.gz   # Linux AppImage+deb archive
 BINARY_PATH=./aspera-product-linux.tar.gz         # legacy alias (same as LINUX)
 BINARY_PATH_WINDOWS=./aspera-product-win.exe      # Windows NSIS installer
@@ -114,9 +121,14 @@ All configuration is loaded from the environment at startup. Missing required va
 | `RPC_URL_ETHEREUM` | No\*     | Ethereum RPC (when set, Ethereum rail is enabled)                                        |
 | `RPC_URL_ARBITRUM` | No\*     | Arbitrum RPC (when set, Arbitrum rail is enabled)                                        |
 | `RPC_URL_BNB`      | No\*     | BNB Chain RPC (when set, BNB rail is enabled)                                            |
+| `RPC_URL_TRON`     | No\*     | Tron JSON-RPC endpoint (`https://api.trongrid.io/jsonrpc`) — when set with `RECIPIENT_WALLET_TRON`, Tron rail is enabled (USDT-only, solidified, KTD5) |
 | `USDC_*` / `USDT_*`| No       | Per-rail contract overrides (`USDC_BASE`, `USDT_BASE`, etc.); decimals stay pinned (KTD1/KTD6) |
 | `ENABLE_RAIL_*`    | No       | `0`/`false`/`no`/`off` disables a rail even when its RPC is set                         |
 | `RECIPIENT_WALLET` | Yes      | 0x-prefixed address that will receive USDC/USDT payments (validated at startup)      |
+| `RECIPIENT_WALLET_TRON` | No\*  | `T…` Base58Check address that will receive official Tron USDT (`TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`, 6 decimals) — checksum-valid, never lowercased; fail-fast if invalid when `RPC_URL_TRON` is set |
+| `ENABLE_RAIL_TRON` | No       | `0`/`false`/`no`/`off` disables Tron even when its RPC is set                           |
+| `USDT_TRON`        | No       | Optional override for official Tron USDT contract — must be checksum-valid `T…` (decimals stay 6) |
+| `TRON_PRO_API_KEY` | No       | Optional `TRON-PRO-API-KEY` header sent on Tron RPC (KTD5)                               |
 | `BINARY_PATH` / `BINARY_PATH_LINUX` | Yes\* | Linux product tarball (`platform=linux`, default) |
 | `BINARY_PATH_WINDOWS` | No\* | Windows NSIS installer (`platform=windows`); 503 if unset |
 | `ALLOWED_ORIGIN_DEV`  | One of\* | Local frontend origin for CORS (e.g. `http://localhost:3000`)                         |
@@ -145,10 +157,11 @@ GET /health
 POST /api/orders
 Content-Type: application/json
 
-{ "wallet_address": "0x..." }
+{ "wallet_address": "0x...", "chain_id": 8453 }
+# Tron: { "wallet_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "chain_id": 728126428 }
 ```
 
-Returns 201 with:
+Returns 201 with (EVM example):
 
 ```json
 {
@@ -156,11 +169,41 @@ Returns 201 with:
   "recipient": "0x...",
   "token_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
   "chain_id": 8453,
-  "amount_micros": 1000000,
-  "amount_display": "1.00",
-  "sign_message": "aspera.dev order ..."
+  "amount_micros": 50000000,
+  "amount_raw": "50000000",
+  "decimals": 6,
+  "amount_display": "50.00",
+  "sign_message": "aspera order ...",
+  "platform": "linux",
+  "tokens": [{ "symbol": "USDC", "contract": "0x833...", "decimals": 6, "amount_raw": "50000000" }],
+  "kind": "evm",
+  "address_format": "evm_hex",
+  "signing": "eip191"
 }
 ```
+
+Tron create (chain `728126428`) validates a checksum-valid `T…` address (never lowercased; `0x` is `400 invalid_wallet_address`), returns the Tron recipient and official USDT only (`T…`, 6 decimals, `50000000` raw) with no USDC projection:
+
+```json
+{
+  "order_id": "...",
+  "recipient": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+  "token_contract": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+  "chain_id": 728126428,
+  "amount_micros": 50000000,
+  "amount_raw": "50000000",
+  "decimals": 6,
+  "amount_display": "50.00",
+  "sign_message": "aspera order ...",
+  "platform": "linux",
+  "tokens": [{ "symbol": "USDT", "contract": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "decimals": 6, "amount_raw": "50000000" }],
+  "kind": "tron",
+  "address_format": "t_base58",
+  "signing": "tip191"
+}
+```
+
+`GET /api/rails` lists every enabled rail with `kind` / `address_format` / `signing` and `tokens` (Tron is USDT-only `T…`, appended last when enabled; disabled Tron omits it and `728126428` is `unsupported_chain`). Clients should branch on `kind` (`evm` vs `tron`) not chain id.
 
 ### Submit Transaction + Signature
 
@@ -174,10 +217,12 @@ Content-Type: application/json
 }
 ```
 
-- Returns 202 while pending.
-- Returns 200 with download token once verified.
-- Returns 422 on on-chain failure (with reason).
-- Returns 409 if the tx_hash was already used.
+- `signature` is EIP-191 `personal_sign` of `aspera order {id}` for EVM orders; for Tron orders it must be TIP-191 V2 `signMessageV2` (`\x19TRON Signed Message:\n` + len + message) recovered to the order's `T…` — EIP-191 or V1 `\n32` fails as `401 invalid_signature` / `signature_mismatch` (AE6).
+- Returns 202 while pending (`confirmations` / `confirmations_required`: EVM uses head depth, Tron uses `0/1` until `tx_block <= finalized` then success/fail).
+- Returns 200 with download token once verified (Tron `paid_token_symbol=USDT`, `paid_token_contract` as `T…`).
+- Returns 422 on on-chain failure (with reason) — unofficial ticker, underpay (49), wrong payer/recipient, reverted, or Tron native TRX with no Transfer all fail.
+- Returns 409 if the tx_hash was already used (UNIQUE).
+- Returns 401 for signature mismatch / bad `v`, 400 for stale status, 503 `rail_unavailable` if the order's rail is disabled after create.
 
 ### Poll Order Status
 
@@ -185,7 +230,15 @@ Content-Type: application/json
 GET /api/orders/{order_id}
 ```
 
-Returns current status and `download_token` (null unless paid).
+Returns current status and `download_token` (null unless paid). While `submitted`, polling re-verifies on the order's rail: EVM re-checks head confirmations, Tron re-checks `tx_block <= finalized` (pending `0/1` until solidified, then `1/1` or terminal `failed`). A disabled rail after submit transitions the order to `failed` (not forever `submitted`).
+
+### List Rails
+
+```
+GET /api/rails
+```
+
+Returns `{ rails: [ { chain_id, name, tokens, kind, address_format, signing } ] }` — EVM rails are `kind=evm` (`evm_hex` / `eip191`), Tron is `kind=tron` (`t_base58` / `tip191`) with USDT-only `T…` tokens, appended last. Missing `RPC_URL_TRON` or `RECIPIENT_WALLET_TRON` omits Tron; `ENABLE_RAIL_TRON=0` disables it.
 
 ### Download
 
