@@ -16,6 +16,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::chain::AcceptedToken;
+
 /// Tron mainnet JSON-RPC chain id (KTD2). Clients branch on `kind`, not this number,
 /// but create-order still binds by it.
 pub const TRON_CHAIN_ID: u64 = 728126428;
@@ -42,6 +44,34 @@ pub fn tron_usdt_20_bytes() -> [u8; 20] {
 /// Must equal `TRON_USDT_AMOUNT_RAW`.
 pub fn tron_usdt_expected_raw() -> u128 {
     crate::chain::token_amount_raw(crate::chain::EXPECTED_AMOUNT_MICROS, TRON_USDT_DECIMALS)
+}
+
+/// Tron payment rail — separate optional slot on AppState (KTD1, KTD5).
+///
+/// Not inserted into the EVM `HashMap<u64, Rail>`. Enabled only when
+/// `RPC_URL_TRON` + checksum-valid `RECIPIENT_WALLET_TRON` are present and
+/// `ENABLE_RAIL_TRON` is not an explicit disable. Product identity stays `T…`
+/// (never lowercased); 20-byte wire form is derived by dropping `0x41` for
+/// JSON-RPC / ABI compares. USDT-only accepted set (KTD3).
+#[derive(Debug, Clone)]
+pub struct TronRail {
+    /// Always `TRON_CHAIN_ID` (728126428) — clients branch on `kind`, not this number.
+    pub chain_id: u64,
+    pub name: String,
+    pub rpc_url: String,
+    /// Verbatim checksum-valid `T…` Tron recipient (never lowercased).
+    pub recipient: String,
+    /// 20-byte wire form of `recipient` (for JSON-RPC log compares).
+    pub recipient_bytes: [u8; 20],
+    /// Official USDT contract `T…` for this rail (pin or `USDT_TRON` override, verbatim).
+    pub usdt_contract: String,
+    /// 20-byte wire form of `usdt_contract`.
+    pub usdt_20: [u8; 20],
+    pub decimals: u8,
+    /// USDT-only accepted set advertised to the frontend (KTD3).
+    pub tokens: Vec<AcceptedToken>,
+    /// Optional `TRON_PRO_API_KEY` — sent as `TRON-PRO-API-KEY` on Tron RPC (KTD5).
+    pub tron_pro_api_key: Option<String>,
 }
 
 /// Validate that `addr` is a checksum-valid Tron Base58Check `T…` address.

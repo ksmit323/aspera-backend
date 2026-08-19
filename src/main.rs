@@ -26,17 +26,21 @@ use std::path::PathBuf;
 use tracing::info;
 
 use crate::chain::Rail;
+use crate::tron::{TronRail, TRON_CHAIN_ID};
 
 /// Shared application state passed to all request handlers via `web::Data`.
 ///
 /// Constructed once at startup in `main`. Handlers access the DB pool,
 /// recipient details (for verification), per-rail RPC, and binary path.
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) struct AppState {
     pub(crate) db: SqlitePool,
     pub(crate) recipient: String,
     pub(crate) recipient_address: Address, // pre-parsed at startup; read by submit-tx/get_order handlers (orders.rs)
     pub(crate) rails: HashMap<u64, Rail>,
+    /// Optional Tron rail — separate slot, not in `rails` (KTD1, KTD5).
+    pub(crate) tron_rail: Option<TronRail>,
     pub(crate) http_client: reqwest::Client, // single pooled client; read by submit-tx/get_order (orders.rs)
     /// Linux product tarball (BINARY_PATH_LINUX or BINARY_PATH).
     pub(crate) binary_path_linux: PathBuf,
@@ -48,6 +52,42 @@ pub(crate) struct AppState {
 impl AppState {
     pub(crate) fn rail(&self, chain_id: u64) -> Option<&Rail> {
         self.rails.get(&chain_id)
+    }
+
+    /// Tron slot accessor (KTD1).
+    #[allow(dead_code)]
+    pub(crate) fn tron_rail(&self) -> Option<&TronRail> {
+        self.tron_rail.as_ref()
+    }
+
+    /// Whether `chain_id` is the Tron chain (728126428) — helper for current and future rail branching.
+    #[allow(dead_code)]
+    pub(crate) fn is_tron_chain(chain_id: u64) -> bool {
+        chain_id == TRON_CHAIN_ID
+    }
+
+    /// Lookup helper: EVM ids use the `rails` map; `728126428` uses the Tron slot (KTD1).
+    ///
+    /// Returns `Some(TronRail)` only when the Tron slot is enabled *and* the chain id matches Tron.
+    /// EVM lookup remains via `rail()`. This helper exists so order handlers can branch without
+    /// manually checking the slot.
+    #[allow(dead_code)]
+    pub(crate) fn tron_rail_for_chain(&self, chain_id: u64) -> Option<&TronRail> {
+        if chain_id == TRON_CHAIN_ID {
+            self.tron_rail.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Whether any rail (EVM or Tron) is enabled for `chain_id`.
+    #[allow(dead_code)]
+    pub(crate) fn has_rail_for_chain(&self, chain_id: u64) -> bool {
+        if chain_id == TRON_CHAIN_ID {
+            self.tron_rail.is_some()
+        } else {
+            self.rails.contains_key(&chain_id)
+        }
     }
 }
 
@@ -69,6 +109,7 @@ async fn main() -> std::io::Result<()> {
         recipient: config.recipient,
         recipient_address: config.recipient_address,
         rails: config.rails,
+        tron_rail: config.tron_rail,
         http_client: config.http_client,
         binary_path_linux: config.binary_path_linux,
         binary_path_windows: config.binary_path_windows,
